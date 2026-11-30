@@ -9,7 +9,7 @@
  *    `hardenVaultFilePermissions`) surfaced in the Right-Side Inspector & Settings.
  * 3. Shared macOS `Developer ID Application` code-signature detector for `updater.ts`.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, ipcMain, safeStorage } from 'electron'
@@ -236,46 +236,63 @@ function clearPublicVaultSecrets(): Promise<void> {
   )))
 }
 
-let cachedSignatureInfo: { codeSigned: boolean; authority?: string } | null = null
+type MacSignatureInfo = { codeSigned: boolean; authority?: string }
+let signaturePromise: Promise<MacSignatureInfo> | undefined
 
 /**
  * Inspect whether the running macOS `.app` bundle carries a valid
- * `Developer ID Application` signature (cached per process).
+ * `Developer ID Application` signature without blocking the main process
+ * (single-flight, cached per process).
  */
-export function inspectMacCodeSignature(): { codeSigned: boolean; authority?: string } {
-  if (cachedSignatureInfo) return cachedSignatureInfo
+export function inspectMacCodeSignature(): Promise<MacSignatureInfo> {
+  if (signaturePromise) return signaturePromise
   if (process.platform !== 'darwin' || !app.isPackaged) {
-    cachedSignatureInfo = { codeSigned: process.platform !== 'darwin' && Boolean(app.isPackaged) }
-    return cachedSignatureInfo
+    signaturePromise = Promise.resolve({ codeSigned: process.platform !== 'darwin' && Boolean(app.isPackaged) })
+    return signaturePromise
   }
-  try {
+  signaturePromise = new Promise<MacSignatureInfo>((resolve) => {
     const exe = process.execPath
     const appIdx = exe.indexOf('.app/')
     const bundlePath = appIdx > 0 ? exe.slice(0, appIdx + 4) : exe
-    // `codesign -dv` normally writes its signature metadata to stderr.
-    const result = spawnSync('/usr/bin/codesign', ['-dv', '--verbose=2', bundlePath], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 3_500
-    })
-    if (result.status === 0 && !result.error) {
-      return parseCodesignOutput(`${result.stdout ?? ''}\n${result.stderr ?? ''}`)
+    let child: ReturnType<typeof spawn>
+    try {
+      // `codesign -dv` writes its signature metadata to stderr.
+      child = spawn('/usr/bin/codesign', ['-dv', '--verbose=2', bundlePath], {
+        stdio: ['ignore', 'pipe', 'pipe']
+      })
+    } catch {
+      resolve({ codeSigned: false })
+      return
     }
-  } catch {
-    /* codesign is unavailable */
-  }
-  cachedSignatureInfo = { codeSigned: false }
-  return cachedSignatureInfo
-}
-
-function parseCodesignOutput(raw: string): { codeSigned: boolean; authority?: string } {
-  const match = /^Authority=(Developer ID Application:[^\r\n]+)$/m.exec(raw)
-  if (match?.[1]) {
-    cachedSignatureInfo = { codeSigned: true, authority: match[1].trim() }
-    return cachedSignatureInfo
-  }
-  cachedSignatureInfo = { codeSigned: false }
-  return cachedSignatureInfo
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const finish = (info: MacSignatureInfo) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(info)
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL')
+    }, 3_500)
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdout.length < 65_536) stdout += chunk.toString('utf8')
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 65_536) stderr += chunk.toString('utf8')
+    })
+    child.on('error', () => finish({ codeSigned: false }))
+    child.on('close', (code) => {
+      if (code !== 0) {
+        finish({ codeSigned: false })
+        return
+      }
+      const match = /^Authority=(Developer ID Application:[^\r\n]+)$/m.exec(`${stdout}\n${stderr}`)
+      finish(match?.[1] ? { codeSigned: true, authority: match[1].trim() } : { codeSigned: false })
+    })
+  })
+  return signaturePromise
 }
 
 function countEntriesInStore(filePath: string): number {
@@ -359,8 +376,7 @@ export function hardenVaultFilePermissions(): number {
 export async function getSecurityVaultStatus(
   req: VaultStatusRequest = {}
 ): Promise<SecurityVaultStatus> {
-  const keychainAvailable = await isVaultEncryptionAvailable()
-  const sig = inspectMacCodeSignature()
+  const [keychainAvailable, sig] = await Promise.all([isVaultEncryptionAvailable(), inspectMacCodeSignature()])
   const stores = AUDITED_STORES.map(auditStoreFile)
 
   let accountAudit: SecurityAccountAudit | undefined

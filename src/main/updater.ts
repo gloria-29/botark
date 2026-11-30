@@ -30,10 +30,10 @@ const SIGNING_ERROR = /ShipIt|code signature|代码不含资源|did not pass val
  * Unsigned/ad-hoc builds fall back to opening the GitHub Release download page;
  * Developer ID signed + notarized builds support native Squirrel auto-install.
  */
-function canAutoInstall(): boolean {
+async function canAutoInstall(): Promise<boolean> {
   if (!app.isPackaged) return false
   if (process.platform === 'darwin') {
-    return inspectMacCodeSignature().codeSigned
+    return (await inspectMacCodeSignature()).codeSigned
   }
   return true
 }
@@ -109,8 +109,8 @@ async function checkViaGitHubApi(attempt: UpdateCheck): Promise<void> {
   }
 }
 
-function configure(): void {
-  const auto = canAutoInstall() && hasAppUpdateConfig()
+async function configure(): Promise<void> {
+  const auto = (await canAutoInstall()) && hasAppUpdateConfig()
   autoUpdater.autoDownload = auto
   autoUpdater.autoInstallOnAppQuit = auto
   autoUpdater.allowPrerelease = false
@@ -163,7 +163,7 @@ function configure(): void {
 }
 
 async function runCheck(attempt: UpdateCheck): Promise<void> {
-  if (canAutoInstall() && hasAppUpdateConfig()) {
+  if ((await canAutoInstall()) && hasAppUpdateConfig()) {
     try {
       const result = await autoUpdater.checkForUpdates()
       if (result) {
@@ -200,8 +200,8 @@ function check(manual = false): Promise<void> {
   return attempt.done
 }
 
-function installOrOpenRelease(): void {
-  if (canAutoInstall() && downloaded) {
+async function installOrOpenRelease(): Promise<void> {
+  if ((await canAutoInstall()) && downloaded) {
     autoUpdater.quitAndInstall(false, true)
     return
   }
@@ -214,7 +214,7 @@ export function registerUpdaterIpc(): void {
     return { ok: true as const }
   })
   ipcMain.handle(UPDATE_CHANNELS.install, async () => {
-    installOrOpenRelease()
+    await installOrOpenRelease()
     return { ok: true as const }
   })
   ipcMain.handle(UPDATE_CHANNELS.version, () => app.getVersion())
@@ -223,7 +223,7 @@ export function registerUpdaterIpc(): void {
 export function startAutoUpdater(): void {
   if (started) return
   started = true
-  configure()
+  void configure()
 
   // Delay first background check so the window can load.
   setTimeout(() => {
