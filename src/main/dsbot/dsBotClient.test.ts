@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import { WebSocketServer } from 'ws'
+import { WebSocketServer, type WebSocket } from 'ws'
 
 const tempDir = mkdtempSync(join(tmpdir(), 'botark-dsbot-test-'))
 
@@ -73,6 +73,13 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
   let relayHttpServer: Server
   let relayWss: WebSocketServer
   let relayPort = 0
+  let relayConnectionCount = 0
+  let relayHandshakeDelayMs = 0
+  const relaySessions = new Set<{
+    ws: WebSocket
+    ready: boolean
+    sendEncrypted: (msg: Record<string, unknown>) => void
+  }>()
 
   const channelCalls: Array<{ endpoint: string; payload: unknown }> = []
   const sseClients: Array<(chunk: string) => void> = []
@@ -281,8 +288,9 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
     relayHttpServer = createServer()
     relayWss = new WebSocketServer({ server: relayHttpServer, path: '/v1/link' })
     relayWss.on('connection', (ws) => {
+      relayConnectionCount++
       let clientDeviceId = ''
-      const connId = 'conn-relay-1'
+      const connId = `conn-relay-${relayConnectionCount}`
       let noise: DsBotNoiseIkSession | null = null
       const inCodec = new DsBotSecureMessageCodec()
       const outCodec = new DsBotSecureMessageCodec()
@@ -292,18 +300,24 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
         ws.send(JSON.stringify({ v: 1, id: `srv-${Date.now()}`, type, timestamp: Date.now(), payload }))
       }
 
-      const sendEncrypted = (msg: Record<string, unknown>) => {
-        if (!noise) return
-        const bytes = new TextEncoder().encode(JSON.stringify(msg))
-        for (const chunk of outCodec.encode(bytes)) {
-          sendFrame('relay', {
-            connectionId: connId,
-            targetDeviceId: clientDeviceId,
-            counter: counter++,
-            ciphertext: toBase64Url(noise.encrypt(chunk))
-          })
+      const session = {
+        ws,
+        ready: false,
+        sendEncrypted: (msg: Record<string, unknown>) => {
+          if (!noise) return
+          const bytes = new TextEncoder().encode(JSON.stringify(msg))
+          for (const chunk of outCodec.encode(bytes)) {
+            sendFrame('relay', {
+              connectionId: connId,
+              targetDeviceId: clientDeviceId,
+              counter: counter++,
+              ciphertext: toBase64Url(noise.encrypt(chunk))
+            })
+          }
         }
       }
+      relaySessions.add(session)
+      ws.on('close', () => relaySessions.delete(session))
 
       ws.on('message', (raw) => {
         const frame = JSON.parse(raw.toString()) as { type: string; payload: Record<string, unknown> }
@@ -333,12 +347,17 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
             return
           }
           const step2 = noise.writeHandshake(encodeHandshakeHello({ name: 'HomeMac-DSBot' }))
-          sendFrame('secure.handshake', {
-            connectionId: connId,
-            targetDeviceId: clientDeviceId,
-            step: 2,
-            data: toBase64Url(step2)
-          })
+          const acceptHandshake = () => {
+            session.ready = true
+            sendFrame('secure.handshake', {
+              connectionId: connId,
+              targetDeviceId: clientDeviceId,
+              step: 2,
+              data: toBase64Url(step2)
+            })
+          }
+          if (relayHandshakeDelayMs > 0) setTimeout(acceptHandshake, relayHandshakeDelayMs)
+          else acceptHandshake()
         } else if (frame.type === 'relay' && noise) {
           const assembled = inCodec.decode(noise.decrypt(fromBase64Url(String(frame.payload.ciphertext))))
           if (!assembled) return
@@ -362,30 +381,33 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
             }
           } else if (ep === 'send') {
             setTimeout(() => {
-              sendEncrypted({
-                v: 1,
-                id: 'ev-1',
-                type: 'event',
-                timestamp: Date.now(),
-                payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', phase: 'start' } }
-              })
-              sendEncrypted({
-                v: 1,
-                id: 'ev-2',
-                type: 'event',
-                timestamp: Date.now(),
-                payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', text: 'Encrypted reply!' } }
-              })
-              sendEncrypted({
-                v: 1,
-                id: 'ev-3',
-                type: 'event',
-                timestamp: Date.now(),
-                payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', phase: 'end' } }
-              })
+              for (const peer of relaySessions) {
+                if (!peer.ready || peer.ws.readyState !== peer.ws.OPEN) continue
+                peer.sendEncrypted({
+                  v: 1,
+                  id: 'ev-1',
+                  type: 'event',
+                  timestamp: Date.now(),
+                  payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', phase: 'start' } }
+                })
+                peer.sendEncrypted({
+                  v: 1,
+                  id: 'ev-2',
+                  type: 'event',
+                  timestamp: Date.now(),
+                  payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', text: 'Encrypted reply!' } }
+                })
+                peer.sendEncrypted({
+                  v: 1,
+                  id: 'ev-3',
+                  type: 'event',
+                  timestamp: Date.now(),
+                  payload: { event: 'stream', data: { botId: 'chief', attemptId: 'r1', phase: 'end' } }
+                })
+              }
             }, 20)
           }
-          sendEncrypted({
+          session.sendEncrypted({
             v: 1,
             id: `res-${req.id}`,
             type: 'rpc.response',
@@ -409,7 +431,10 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
     await Promise.all([
       new Promise<void>((r) => mcpServer.close(() => r())),
       new Promise<void>((r) => channelServer.close(() => r())),
-      new Promise<void>((r) => relayWss.close(() => relayHttpServer.close(() => r())))
+      new Promise<void>((r) => {
+        for (const ws of relayWss.clients) ws.terminate()
+        relayWss.close(() => relayHttpServer.close(() => r()))
+      })
     ])
     rmSync(tempDir, { recursive: true, force: true })
   })
@@ -572,5 +597,47 @@ describe('dsBotClient (MCP, Channel SSE, and Encrypted Relay)', () => {
       text: 'Encrypted ping'
     })
     expect(res.replyText).toBe('Encrypted reply!')
+  })
+
+  it('shares a single in-flight relay connection across concurrent calls without duplicating stream deltas', async () => {
+    const accountId = 'acc_ds_relay_singleflight'
+    const keys = generateX25519KeyPair()
+    const existingRelay = {
+      relayServer: `ws://127.0.0.1:${relayPort}/v1/link`,
+      hostDeviceId,
+      hostKey: hostKeys.publicKey,
+      deviceId: deviceIdForPublicKey(keys.publicKey),
+      publicKey: keys.publicKey,
+      privateKey: keys.privateKey,
+      accessToken: 'relay_token_singleflight'
+    }
+    await saveDsBotAccount({
+      accountId,
+      mode: 'relay',
+      expectedRevision: getDsBotAccountRevision(accountId),
+      ...existingRelay
+    })
+
+    relayHandshakeDelayMs = 30
+    const connectionsBefore = relayConnectionCount
+    const deltas: string[] = []
+    try {
+      const [sent, probe] = await Promise.all([
+        sendDsBotMessage({
+          accountId,
+          agentId: 'bot:chief',
+          text: 'Concurrent ping',
+          callbacks: { onDelta: (d) => deltas.push(d.text) }
+        }),
+        probeDsBotConnection({ accountId, mode: 'relay', existingRelay })
+      ])
+
+      expect(probe.authenticated).toBe(true)
+      expect(relayConnectionCount - connectionsBefore).toBe(1)
+      expect(sent.replyText).toBe('Encrypted reply!')
+      expect(deltas).toEqual(['Encrypted reply!', 'Encrypted reply!'])
+    } finally {
+      relayHandshakeDelayMs = 0
+    }
   })
 })

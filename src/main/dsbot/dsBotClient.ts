@@ -28,7 +28,12 @@ import {
   parseDsBotPairingUri,
   randomBase64UrlToken
 } from './dsBotNoise'
-import { DsBotRelayClient, type DsBotRelayEvent } from './dsBotRelay'
+import {
+  DsBotRelayClient,
+  type DsBotRelayEvent,
+  type DsBotRelayHost,
+  type DsBotRelayIdentity
+} from './dsBotRelay'
 import {
   detectLocalDsBotDiskConfig,
   getDsBotAccount,
@@ -137,6 +142,7 @@ interface ActiveTurnTracker {
 }
 
 const activeRelays = new Map<string, DsBotRelayClient>()
+const activeRelayConnects = new Map<string, Promise<DsBotRelayClient>>()
 const activeChannelFeeds = new Map<string, AbortController>()
 const activeTurns = new Map<string, ActiveTurnTracker>()
 const accountBotNameMap = new Map<string, Map<string, string>>()
@@ -331,6 +337,66 @@ async function mcpCallTool<T = unknown>(
   }
 }
 
+function connectRelayClient(
+  accountId: string,
+  options: {
+    host: DsBotRelayHost
+    identity: DsBotRelayIdentity
+    pairingCode?: string
+  },
+  reuseExisting: boolean
+): Promise<DsBotRelayClient> {
+  if (reuseExisting) {
+    const existing = activeRelays.get(accountId)
+    if (existing?.connected) return Promise.resolve(existing)
+    const inFlight = activeRelayConnects.get(accountId)
+    if (inFlight) return inFlight
+  }
+
+  const isCurrent = () => activeRelayConnects.get(accountId) === promise
+  const promise = (async () => {
+    const proxyUrl = await loadAccountProxyUrl(accountId).catch(() => undefined)
+    if (!isCurrent()) {
+      throw new DsBotApiError('DS Bot 加密连接已取消或已被替换', 400, 'connect_superseded')
+    }
+    const agent = proxyUrl ? proxyWsAgent(proxyUrl) : undefined
+    const client = new DsBotRelayClient({
+      host: options.host,
+      identity: options.identity,
+      clientName: 'BotArk Desktop',
+      ...(options.pairingCode ? { pairingCode: options.pairingCode } : {}),
+      agent
+    })
+
+    client.onEvent((ev) => handleNativeFeedEvent(accountId, ev))
+    client.onClose(() => {
+      if (activeRelays.get(accountId) === client) {
+        activeRelays.delete(accountId)
+      }
+    })
+
+    try {
+      await client.connect()
+      if (!isCurrent()) {
+        throw new DsBotApiError('DS Bot 加密连接已取消或已被替换', 400, 'connect_superseded')
+      }
+      const previous = activeRelays.get(accountId)
+      if (previous && previous !== client) previous.close()
+      activeRelays.set(accountId, client)
+      return client
+    } catch (error) {
+      client.close()
+      throw error
+    } finally {
+      if (isCurrent()) {
+        activeRelayConnects.delete(accountId)
+      }
+    }
+  })()
+  activeRelayConnects.set(accountId, promise)
+  return promise
+}
+
 async function ensureRelayClient(account: ResolvedDsBotAccount): Promise<DsBotRelayClient> {
   const existing = activeRelays.get(account.accountId)
   if (existing?.connected) return existing
@@ -339,34 +405,23 @@ async function ensureRelayClient(account: ResolvedDsBotAccount): Promise<DsBotRe
     throw new DsBotApiError('DS Bot 加密配对信息不完整，请重新粘贴配对链接', 401, 'incomplete_relay')
   }
 
-  const proxyUrl = await loadAccountProxyUrl(account.accountId).catch(() => undefined)
-  const agent = proxyUrl ? proxyWsAgent(proxyUrl) : undefined
-  const client = new DsBotRelayClient({
-    host: {
-      server: account.relayServer,
-      hostDeviceId: account.hostDeviceId,
-      hostKey: account.hostKey
+  return connectRelayClient(
+    account.accountId,
+    {
+      host: {
+        server: account.relayServer,
+        hostDeviceId: account.hostDeviceId,
+        hostKey: account.hostKey
+      },
+      identity: {
+        deviceId: account.deviceId,
+        publicKey: account.publicKey,
+        privateKey: account.privateKey,
+        accessToken: account.accessToken
+      }
     },
-    identity: {
-      deviceId: account.deviceId,
-      publicKey: account.publicKey,
-      privateKey: account.privateKey,
-      accessToken: account.accessToken
-    },
-    clientName: 'BotArk Desktop',
-    agent
-  })
-
-  client.onEvent((ev) => handleNativeFeedEvent(account.accountId, ev))
-  client.onClose(() => {
-    if (activeRelays.get(account.accountId) === client) {
-      activeRelays.delete(account.accountId)
-    }
-  })
-
-  await client.connect()
-  activeRelays.set(account.accountId, client)
-  return client
+    true
+  )
 }
 
 function handleNativeFeedEvent(accountId: string, ev: DsBotRelayEvent): void {
@@ -514,12 +569,14 @@ export function stopDsBotLiveConnection(accountId: string): void {
   if (accountId === '*') {
     for (const [, ctrl] of activeChannelFeeds) ctrl.abort()
     activeChannelFeeds.clear()
+    activeRelayConnects.clear()
     for (const [, relay] of activeRelays) relay.close()
     activeRelays.clear()
     return
   }
   activeChannelFeeds.get(accountId)?.abort()
   activeChannelFeeds.delete(accountId)
+  activeRelayConnects.delete(accountId)
   activeRelays.get(accountId)?.close()
   activeRelays.delete(accountId)
 }
@@ -754,7 +811,6 @@ export async function probeDsBotConnection(args: {
     }
 
     // Relay mode (either fresh pairing via pairingUri, or reconnecting existing identity)
-    const agent = proxyUrl ? proxyWsAgent(proxyUrl) : undefined
     let relayInfo = args.existingRelay
     let pairingCode: string | undefined
 
@@ -787,39 +843,25 @@ export async function probeDsBotConnection(args: {
       }
     }
 
-    // Reuse existing live relay when re-checking without a fresh pairing URI
-    const existingLive = !pairingCode ? activeRelays.get(args.accountId) : undefined
-    const client =
-      existingLive?.connected
-        ? existingLive
-        : new DsBotRelayClient({
-            host: {
-              server: relayInfo.relayServer,
-              hostDeviceId: relayInfo.hostDeviceId,
-              hostKey: relayInfo.hostKey
-            },
-            identity: {
-              deviceId: relayInfo.deviceId,
-              publicKey: relayInfo.publicKey,
-              privateKey: relayInfo.privateKey,
-              accessToken: relayInfo.accessToken
-            },
-            clientName: 'BotArk Desktop',
-            pairingCode,
-            agent
-          })
-
-    if (!client.connected) {
-      client.onEvent((ev) => handleNativeFeedEvent(args.accountId, ev))
-      client.onClose(() => {
-        if (activeRelays.get(args.accountId) === client) {
-          activeRelays.delete(args.accountId)
-        }
-      })
-      await client.connect()
-      activeRelays.get(args.accountId)?.close()
-      activeRelays.set(args.accountId, client)
-    }
+    // Reuse existing live or in-flight relay when re-checking without a fresh pairing URI
+    const client = await connectRelayClient(
+      args.accountId,
+      {
+        host: {
+          server: relayInfo.relayServer,
+          hostDeviceId: relayInfo.hostDeviceId,
+          hostKey: relayInfo.hostKey
+        },
+        identity: {
+          deviceId: relayInfo.deviceId,
+          publicKey: relayInfo.publicKey,
+          privateKey: relayInfo.privateKey,
+          accessToken: relayInfo.accessToken
+        },
+        ...(pairingCode ? { pairingCode } : {})
+      },
+      !pairingCode
+    )
 
     const [hello, state] = await Promise.all([
       client.callBot<{ plugin?: { version?: string } }>('hello', { api: [1] }).catch(() => null),
