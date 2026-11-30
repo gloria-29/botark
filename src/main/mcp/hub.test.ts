@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parse } from 'yaml'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
@@ -574,5 +575,64 @@ describe('workspace MCP hub', () => {
       '-e',
       stdioEchoScript('custom_kept')
     ])
+  })
+
+  it('keeps a fast-connected server alive when tools/list finishes after the connect timeout', async () => {
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    const mcp = new Server({ name: 'slow-tools', version: '1' }, { capabilities: { tools: {} } })
+    let markListStarted!: () => void
+    const listStarted = new Promise<void>((resolve) => {
+      markListStarted = resolve
+    })
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => {
+      markListStarted()
+      // Under VITEST, CONNECT_TIMEOUT_MS is 2_500 and LIST_TOOLS_TIMEOUT_MS is 4_000.
+      await new Promise((resolve) => setTimeout(resolve, 3_000))
+      return { tools: [{ name: 'slow_ping', inputSchema: { type: 'object' } }] }
+    })
+    await mcp.connect(serverTransport)
+
+    const realConnect = Client.prototype.connect
+    const connectSpy = vi.spyOn(Client.prototype, 'connect').mockImplementation(function (
+      this: Client,
+      _transport,
+      options
+    ) {
+      return realConnect.call(this, clientTransport, options)
+    })
+
+    vi.useFakeTimers()
+    try {
+      await request('room', {
+        op: 'upsert',
+        server: {
+          name: 'slow-tools',
+          transport: 'streamable-http',
+          url: 'http://127.0.0.1:9/mcp'
+        }
+      })
+      const outcome = request('room', { op: 'start', server: 'slow-tools' }).then(
+        (view) => ({ ok: true as const, view }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+
+      await listStarted
+      await vi.advanceTimersByTimeAsync(2_600)
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      const result = await outcome
+      expect(result.ok ? undefined : result.error).toBeUndefined()
+      if (!result.ok) throw result.error
+      expect(result.view.servers.find((s) => s.name === 'slow-tools')).toMatchObject({
+        running: true,
+        toolCount: 1
+      })
+      expect(result.view.tools.some((t) => t.name.endsWith('__slow_ping'))).toBe(true)
+    } finally {
+      connectSpy.mockRestore()
+      vi.useRealTimers()
+      await stopWorkspaces()
+      await mcp.close()
+    }
   })
 })

@@ -659,6 +659,7 @@ async function startExternal(
         throw new Error(`无效的 MCP 配置（${name}）：缺少 command 或 url`)
       }
 
+      clearTimeout(timeoutTimer)
       assertStarting()
 
       const tools: WorkspaceTool[] = []
