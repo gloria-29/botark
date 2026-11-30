@@ -1,8 +1,9 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { type ReactNode, memo, useEffect, useState } from 'react'
+import { type ReactNode, Fragment, createElement, memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Copy, Download, Image as ImageIcon, X, ZoomIn } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { t } from '@/lib/i18n'
+import { usePrefsStore } from '@/store/prefsStore'
 
 /**
  * Full-featured native Markdown renderer for Muse / Grok Bot replies & reports:
@@ -699,6 +700,83 @@ function removeHatchWidgets(text: string): string {
   return pieces.join('')
 }
 
+interface MarkdownBlockOptions {
+  locale: string
+  onFileLinkClick?: (path: string, label: string) => void
+  suppressWorkspaceImages?: boolean
+  onLinkClick?: (href: string, label: string) => boolean
+}
+
+const BLOCK_CACHE_LIMIT = 400
+const blockCache = new Map<string, ReactNode[]>()
+const handlerIds = new WeakMap<Function, number>()
+let nextHandlerId = 1
+
+function handlerId(fn?: Function): number {
+  if (!fn) return 0
+  let id = handlerIds.get(fn)
+  if (!id) {
+    id = nextHandlerId++
+    handlerIds.set(fn, id)
+  }
+  return id
+}
+
+function cachedBlock(key: string, parse: () => ReactNode[]): ReactNode[] {
+  const hit = blockCache.get(key)
+  if (hit) {
+    blockCache.delete(key)
+    blockCache.set(key, hit)
+    return hit
+  }
+  const nodes = parse()
+  blockCache.set(key, nodes)
+  if (blockCache.size > BLOCK_CACHE_LIMIT) {
+    blockCache.delete(blockCache.keys().next().value!)
+  }
+  return nodes
+}
+
+/**
+ * Blocks separated by a blank line outside a fenced code block never change
+ * when more text is appended, so streaming only re-parses the trailing block.
+ */
+export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions): ReactNode[] {
+  const cleaned = removeHatchWidgets(text).replace(/\r\n/g, '\n')
+  const lines = cleaned.split('\n')
+  const flags = `${options.locale}|${handlerId(options.onFileLinkClick)}|${options.suppressWorkspaceImages ? 1 : 0}|${handlerId(options.onLinkClick)}`
+  const out: ReactNode[] = []
+  let blockStart = 0
+  let hasContent = false
+  let inFence = false
+  let key = 0
+
+  const append = (from: number, to: number, cacheable: boolean) => {
+    if (from >= to) return
+    const slice = lines.slice(from, to).join('\n')
+    const nodes = cacheable
+      ? cachedBlock(`${flags}|${slice}`, () => renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick))
+      : renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick)
+    out.push(createElement(Fragment, { key: key++ }, nodes))
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!
+    if (line.trimStart().startsWith('```')) inFence = !inFence
+    if (!inFence && !line.trim()) {
+      if (hasContent) {
+        append(blockStart, i, true)
+        blockStart = i + 1
+        hasContent = false
+      }
+    } else if (line.trim()) {
+      hasContent = true
+    }
+  }
+  append(blockStart, lines.length, false)
+  return out
+}
+
 export const MarkdownText = memo(function MarkdownText({
   text,
   className,
@@ -712,12 +790,31 @@ export const MarkdownText = memo(function MarkdownText({
   suppressWorkspaceImages?: boolean
   onLinkClick?: (href: string, label: string) => boolean
 }) {
-  if (!/[*_`#\-|>~\[\]]|\n\d+\.|https?:\/\//.test(text) && !text.includes('```')) {
+  const locale = usePrefsStore((s) => s.locale)
+  const handlersRef = useRef({ onFileLinkClick, onLinkClick })
+  handlersRef.current = { onFileLinkClick, onLinkClick }
+  const [dispatchers] = useState(() => ({
+    fileLink: (path: string, label: string) => handlersRef.current.onFileLinkClick?.(path, label),
+    link: (href: string, label: string) => handlersRef.current.onLinkClick?.(href, label) ?? false
+  }))
+  const hasFileLink = Boolean(onFileLinkClick)
+  const hasLink = Boolean(onLinkClick)
+  const plain = !/[*_`#\-|>~\[\]]|\n\d+\.|https?:\/\//.test(text) && !text.includes('```')
+  const nodes = useMemo(
+    () => plain ? null : renderMarkdownBlocks(text, {
+      locale,
+      onFileLinkClick: hasFileLink ? dispatchers.fileLink : undefined,
+      suppressWorkspaceImages,
+      onLinkClick: hasLink ? dispatchers.link : undefined
+    }),
+    [plain, text, locale, hasFileLink, hasLink, suppressWorkspaceImages, dispatchers]
+  )
+  if (plain) {
     return <span className={cn('whitespace-pre-wrap break-words', className)}>{text}</span>
   }
   return (
     <div className={cn('break-words [&_p+p]:mt-2', className)}>
-      {renderBlocks(text, onFileLinkClick, suppressWorkspaceImages, onLinkClick)}
+      {nodes}
     </div>
   )
 })
