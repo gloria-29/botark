@@ -9,6 +9,7 @@ import { mentions, roomMarkdown, splitMentionSegments, stripFinalPrefix, turnPro
 import {
   clearRoomTranscript,
   deleteRoom,
+  flushRoomPersistence,
   renameRoom,
   setRoomAdministrator,
   stopRoom,
@@ -773,7 +774,8 @@ it('only advances the cursor with a platform session and replays context until t
   expect(calls[2]?.text).not.toContain('First reply')
 })
 
-it('skips serialization for transient updates and skips writes for an equivalent rooms payload', () => {
+it('skips persistence for transient updates and flushes changed rooms once per burst', () => {
+  vi.useFakeTimers()
   const data = new Map<string, string>()
   const setItem = vi.fn((name: string, value: string) => { data.set(name, value) })
   vi.stubGlobal('localStorage', {
@@ -781,18 +783,31 @@ it('skips serialization for transient updates and skips writes for an equivalent
     setItem,
     removeItem: (name: string) => data.delete(name)
   })
-  const toJSON = vi.fn(() => ({ id: 'storage-room' }))
-  const room = { id: 'storage-room', title: 'Storage', toJSON } as unknown as CollabRoom
-  useRooms.setState({ rooms: [room] })
-  useRooms.setState({ speakers: { [room.id]: 'Muse' }, turnProgress: { [room.id]: { turn: 1, limit: 8 } } })
-  useRooms.setState({ errors: { [room.id]: 'Transient error' } })
-  expect(toJSON).toHaveBeenCalledOnce()
-  expect(setItem).toHaveBeenCalledOnce()
-  useRooms.setState({ rooms: [{ ...room }] })
-  expect(toJSON).toHaveBeenCalledTimes(2)
-  expect(setItem).toHaveBeenCalledOnce()
-  useRooms.setState({ rooms: [] })
-  expect(setItem).toHaveBeenCalledTimes(2)
+  try {
+    const toJSON = vi.fn(function (this: { id: string; brief?: string }) { return { id: this.id, brief: this.brief } })
+    const room = { id: 'storage-room', title: 'Storage', toJSON } as unknown as CollabRoom
+    useRooms.setState({ rooms: [room] })
+    flushRoomPersistence()
+    expect(toJSON).toHaveBeenCalledOnce()
+    expect(setItem).toHaveBeenCalledOnce()
+    useRooms.setState({ speakers: { [room.id]: 'Muse' }, turnProgress: { [room.id]: { turn: 1, limit: 8 } } })
+    useRooms.setState({ errors: { [room.id]: 'Transient error' } })
+    vi.advanceTimersByTime(500)
+    expect(toJSON).toHaveBeenCalledOnce()
+    expect(setItem).toHaveBeenCalledOnce()
+    useRooms.setState({ rooms: [{ ...room, brief: 'first' }] })
+    useRooms.setState({ rooms: [{ ...room, brief: 'latest' }] })
+    expect(toJSON).toHaveBeenCalledOnce()
+    vi.advanceTimersByTime(350)
+    expect(toJSON).toHaveBeenCalledTimes(2)
+    expect(setItem).toHaveBeenCalledTimes(2)
+    expect(data.get('botark-collaboration-rooms')).toContain('latest')
+    useRooms.setState({ rooms: [] })
+    vi.advanceTimersByTime(350)
+    expect(setItem).toHaveBeenCalledTimes(3)
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('recovers invalid tool JSON locally and continues queued peers', async () => {

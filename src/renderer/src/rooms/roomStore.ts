@@ -53,19 +53,31 @@ function roomStorageBacking(): Storage | undefined {
   }
 }
 
+const ROOMS_STORAGE_KEY = 'botark-collaboration-rooms'
 let storedRooms: {
   backing: Storage
   name: string
-  value: string | null
   rooms?: CollabRoom[]
   version?: number
 } | undefined
-const safeRoomStorage = createSafeStorage(roomStorageBacking, () => { storedRooms = undefined })
+const safeRoomStorage = createSafeStorage(roomStorageBacking, () => { storedRooms = undefined }, { debounceMs: 350 })
+
+export const flushRoomPersistence = safeRoomStorage.flush
+
+export function clearRoomPersistence(): void {
+  storedRooms = undefined
+  safeRoomStorage.removeItem(ROOMS_STORAGE_KEY)
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener?.('pagehide', flushRoomPersistence)
+}
+
 const roomStorage: PersistStorage<Pick<RoomState, 'rooms'>> = {
   getItem(name) {
     const backing = roomStorageBacking()
     const value = safeRoomStorage.getItem(name)
-    storedRooms = backing ? { backing, name, value } : undefined
+    storedRooms = backing ? { backing, name } : undefined
     return value ? JSON.parse(value) : null
   },
   setItem(name, item) {
@@ -73,9 +85,8 @@ const roomStorage: PersistStorage<Pick<RoomState, 'rooms'>> = {
     if (!backing) return
     const previous = storedRooms?.backing === backing && storedRooms.name === name ? storedRooms : undefined
     if (previous?.rooms === item.state.rooms && previous.version === item.version) return
-    const value = JSON.stringify(item)
-    storedRooms = { backing, name, value, rooms: item.state.rooms, version: item.version }
-    if (value !== previous?.value) safeRoomStorage.setItem(name, value)
+    storedRooms = { backing, name, rooms: item.state.rooms, version: item.version }
+    safeRoomStorage.setItem(name, () => JSON.stringify(item))
   },
   removeItem(name) {
     storedRooms = undefined
@@ -95,7 +106,7 @@ export const useRooms = create<RoomState>()(
       externalAudiences: {}
     }),
     {
-      name: 'botark-collaboration-rooms',
+      name: ROOMS_STORAGE_KEY,
       storage: roomStorage,
       partialize: (s) => ({ rooms: s.rooms }),
       onRehydrateStorage: () => (state) => {
