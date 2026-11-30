@@ -3,7 +3,6 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { adapterRegistry } from '@adapters/registry'
 import { ChatArea } from '@/components/chat/ChatArea'
 import { AppShell } from '@/components/layout/AppShell'
-import { InfoPanel } from '@/components/info/InfoPanel'
 import { hasSeenOnboarding } from '@/components/onboarding/onboardingState'
 import { Sidebar } from '@/components/sidebar/Sidebar'
 import { ErrorBoundary } from '@/components/ui/ErrorBoundary'
@@ -23,6 +22,7 @@ const RoomView = lazy(() => import('@/rooms/RoomView').then(({ RoomView }) => ({
 const RoomInspectorPanel = lazy(() =>
   import('@/rooms/RoomInspectorPanel').then(({ RoomInspectorPanel }) => ({ default: RoomInspectorPanel }))
 )
+const InfoPanel = lazy(() => import('@/components/info/InfoPanel').then(({ InfoPanel }) => ({ default: InfoPanel })))
 const AddBotDialog = lazy(() => import('@/components/add-bot/AddBotDialog').then(({ AddBotDialog }) => ({ default: AddBotDialog })))
 const OnboardingDialog = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingDialog }) => ({ default: OnboardingDialog }))
@@ -31,7 +31,7 @@ const CommandPalette = lazy(() =>
   import('@/components/palette/CommandPalette').then(({ CommandPalette }) => ({ default: CommandPalette }))
 )
 
-function OnDemandDialog({ open, children }: { open: boolean; children: ReactNode }) {
+function OnDemandMount({ open, children }: { open: boolean; children: ReactNode }) {
   const [hasOpened, setHasOpened] = useState(open)
   useEffect(() => {
     if (open) setHasOpened(true)
@@ -250,24 +250,24 @@ export default function App() {
           aside={
             <ErrorBoundary surface={desktopCopy("右侧面板", "Right-side panel")} resetKey={selectedBotId}>
               <Suspense fallback={null}>
-                {activeRoom ? <RoomInspectorPanel room={activeRoom} /> : <InfoPanel />}
+                {activeRoom ? <RoomInspectorPanel room={activeRoom} /> : <OnDemandMount open={infoOpen}><InfoPanel /></OnDemandMount>}
               </Suspense>
             </ErrorBoundary>
           }
         />
       </div>
-      <OnDemandDialog open={addBotOpen}>
+      <OnDemandMount open={addBotOpen}>
         <AddBotDialog />
-      </OnDemandDialog>
-      <OnDemandDialog open={onboardingOpen}>
+      </OnDemandMount>
+      <OnDemandMount open={onboardingOpen}>
         <OnboardingDialog />
-      </OnDemandDialog>
-      <OnDemandDialog open={libraryOpen}>
+      </OnDemandMount>
+      <OnDemandMount open={libraryOpen}>
         <PromptLibraryDialog />
-      </OnDemandDialog>
-      <OnDemandDialog open={paletteOpen}>
+      </OnDemandMount>
+      <OnDemandMount open={paletteOpen}>
         <CommandPalette />
-      </OnDemandDialog>
+      </OnDemandMount>
     </>
   )
 }
