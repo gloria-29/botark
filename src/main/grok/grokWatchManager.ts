@@ -52,7 +52,7 @@ export interface GrokAccountWatchHandle {
   rebindNetwork: () => void
   watchesSession: (agentId: string, sessionId: string) => boolean
   updateTargets: (
-    agentIds: string[],
+    agentIds?: string[],
     conversationMap?: Record<string, string | string[]>,
     targets?: GrokWatchTarget[]
   ) => void
@@ -69,6 +69,15 @@ export interface GrokAccountWatchHandle {
 
 function maxSeqStr(a: string, b: string): string {
   return grokSeq(a) >= grokSeq(b) ? a : b
+}
+
+function sessionAtOrAfter(sessionId: string, pinned: string): boolean {
+  if (sessionId === pinned) return true
+  if (!sessionId) return false
+  if (/^\d+$/.test(sessionId) && /^\d+$/.test(pinned)) {
+    return BigInt(sessionId) > BigInt(pinned)
+  }
+  return sessionId > pinned
 }
 
 const ACTIVITY_LABELS: Record<string, { text: string; emoji: string }> = {
@@ -108,6 +117,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private readonly emit: (event: GrokMainEvent) => void
   private readonly cursors = new Map<string, AgentCursorState>()
   private readonly conversations = new Map<string, { agentId: string; sessionId: string }>()
+  private readonly standalonePins = new Map<string, string>()
   private readonly conversationsByScope = new Map<string, Set<string>>()
   private readonly boundAgents = new Set<string>()
   private readonly approvals = new Map<string, GrokPendingApprovalItem>()
@@ -168,11 +178,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
   }
 
   updateTargets(
-    agentIds: string[],
+    agentIds?: string[],
     conversationMap?: Record<string, string | string[]>,
     targets: GrokWatchTarget[] = []
   ): void {
-    const size = this.cursors.size
+    const previousKeys = new Set(this.cursors.keys())
+    const liveKeys = new Set<string>()
     if (conversationMap) {
       const previous = new Map(this.conversations)
       this.conversations.clear()
@@ -182,17 +193,49 @@ class AccountWatchController implements GrokAccountWatchHandle {
           if (!conversationId) continue
           const old = previous.get(conversationId)
           const sessionId = old?.agentId === agentId ? old.sessionId : ''
+          liveKeys.add(grokSessionKey(agentId, sessionId))
           this.cursor(agentId, sessionId)
           this.conversations.set(conversationId, { agentId, sessionId })
         }
       }
+    } else {
+      for (const { agentId, sessionId } of this.conversations.values()) {
+        liveKeys.add(grokSessionKey(agentId, sessionId))
+      }
     }
-    for (const id of agentIds) if (id) this.cursor(id, '')
+    if (Array.isArray(agentIds)) {
+      for (const id of agentIds) {
+        if (!id) continue
+        liveKeys.add(grokSessionKey(id, ''))
+        this.cursor(id, '')
+      }
+    } else {
+      for (const cursor of this.cursors.values()) {
+        if (!cursor.sessionId) liveKeys.add(grokSessionKey(cursor.agentId, ''))
+      }
+    }
     for (const target of targets) {
       const { agentId, sessionId, conversationId } = target
       if (!agentId || typeof sessionId !== 'string') continue
+      liveKeys.add(grokSessionKey(agentId, sessionId))
       this.cursor(agentId, sessionId)
-      if (conversationId) this.conversations.set(conversationId, target)
+      if (conversationId) {
+        this.conversations.set(conversationId, target)
+        const pinned = this.standalonePins.get(agentId)
+        if (pinned !== undefined && sessionAtOrAfter(sessionId, pinned)) {
+          this.standalonePins.delete(agentId)
+        }
+      } else if (sessionId) {
+        this.standalonePins.set(agentId, sessionId)
+      }
+    }
+    for (const [agentId, sessionId] of this.standalonePins) {
+      liveKeys.add(grokSessionKey(agentId, sessionId))
+    }
+    for (const key of this.cursors.keys()) {
+      if (liveKeys.has(key)) continue
+      this.cursors.delete(key)
+      this.recentTools.delete(key)
     }
     if (conversationMap || targets.some((target) => target.conversationId)) {
       this.conversationsByScope.clear()
@@ -205,7 +248,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
         this.boundAgents.add(target.agentId)
       }
     }
-    if (!this.stopped && (!this.loopPromise || this.cursors.size !== size)) {
+    const changed = previousKeys.size !== liveKeys.size || [...liveKeys].some((key) => !previousKeys.has(key))
+    if (!this.stopped && (!this.loopPromise || changed)) {
       this.triggerReconnect()
     }
   }
@@ -668,7 +712,7 @@ export function ensureGrokAccountWatch(opts: {
     })
     watches.set(opts.accountId, ctrl)
   }
-  ctrl.updateTargets(opts.agentIds ?? [], opts.conversationMap, opts.targets)
+  ctrl.updateTargets(opts.agentIds, opts.conversationMap, opts.targets)
   return ctrl
 }
 
