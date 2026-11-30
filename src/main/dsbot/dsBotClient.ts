@@ -843,7 +843,6 @@ export async function probeDsBotConnection(args: {
       }
     }
 
-    // Reuse existing live or in-flight relay when re-checking without a fresh pairing URI
     const client = await connectRelayClient(
       args.accountId,
       {
