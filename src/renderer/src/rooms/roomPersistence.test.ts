@@ -51,8 +51,9 @@ it('coalesces a burst of room updates into one deferred serialization and write'
   const room = seedRoom()
   renameRoom(room.id, 'Step 1')
   renameRoom(room.id, 'Step 2')
-  updateRoomConfig(room.id, { title: 'Step 3', limit: 6 })
-  updateRoomConfig(room.id, { title: 'Step 4', limit: 8 })
+  renameRoom(room.id, 'Step 3')
+  updateRoomConfig(room.id, { limit: 6 })
+  updateRoomConfig(room.id, { limit: 8 })
   renameRoom(room.id, 'Final title')
 
   expect(storage.setItem).not.toHaveBeenCalled()

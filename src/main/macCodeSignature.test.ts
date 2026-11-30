@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vites
 
 const dir = mkdtempSync(join(tmpdir(), 'botark-codesign-'))
 const spawnMock = vi.fn()
-const spawnSyncMock = vi.fn(() => { throw new Error('spawnSync blocks the main process') })
+const spawnSyncMock = vi.fn((..._args: unknown[]) => { throw new Error('spawnSync blocks the main process') })
 
 vi.mock('node:child_process', () => ({
   spawn: (...args: unknown[]) => spawnMock(...args),
