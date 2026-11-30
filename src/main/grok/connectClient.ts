@@ -29,6 +29,9 @@ export const GROK_SERVICES: Record<GrokServiceId, string> = {
 /** Match Grok Bot.app 1.1.0 sand client identity (`main-core.cjs`). */
 export const GROK_SAND_CLIENT_VERSION = '1.1.0'
 
+/** Upper bound for a single Connect envelope payload on `WatchGrokBotTranscripts`. */
+export const MAX_WATCH_FRAME_BYTES = 4 * 1024 * 1024
+
 /** Protobuf enum values from `0.79.3` `proto.cjs`. */
 export const GROK_USER_MESSAGE_INITIATOR = {
   UNSPECIFIED: 0,
@@ -817,21 +820,50 @@ export class GrokConnectClient {
     const cancel = () => { void reader.cancel().catch(() => undefined) }
     signal?.addEventListener('abort', cancel, { once: true })
     const decoder = new TextDecoder()
-    let buffer = Buffer.alloc(0)
+    const header = Buffer.alloc(5)
+    let chunks: Buffer[] = []
+    let bufferedBytes = 0
     try {
       while (true) {
         signal?.throwIfAborted()
         const { done, value } = await reader.read()
         signal?.throwIfAborted()
         if (done) break
-        buffer = Buffer.concat([buffer, Buffer.from(value)])
-        while (buffer.length >= 5) {
+        if (value.byteLength > 0) {
+          chunks.push(Buffer.from(value))
+          bufferedBytes += value.byteLength
+        }
+        while (bufferedBytes >= 5) {
           signal?.throwIfAborted()
-          const flags = buffer[0]!
-          const len = buffer.readUInt32BE(1)
-          if (buffer.length < 5 + len) break
-          const payload = buffer.subarray(5, 5 + len)
-          buffer = buffer.subarray(5 + len)
+          if (chunks[0]!.length >= 5) {
+            chunks[0]!.copy(header, 0, 0, 5)
+          } else {
+            let copied = 0
+            for (const chunk of chunks) {
+              const count = Math.min(chunk.length, 5 - copied)
+              chunk.copy(header, copied, 0, count)
+              copied += count
+              if (copied === 5) break
+            }
+          }
+          const flags = header[0]!
+          const len = header.readUInt32BE(1)
+          if (len > MAX_WATCH_FRAME_BYTES) {
+            throw new GrokConnectError(
+              0,
+              `Watch frame length ${len} exceeds the ${MAX_WATCH_FRAME_BYTES}-byte limit`,
+              'frame_too_large'
+            )
+          }
+          const frameLength = 5 + len
+          if (bufferedBytes < frameLength) break
+          if (chunks.length > 1) {
+            chunks = [Buffer.concat(chunks, bufferedBytes)]
+          }
+          const frame = chunks[0]!
+          const payload = Buffer.from(frame.subarray(5, frameLength))
+          bufferedBytes -= frameLength
+          chunks = bufferedBytes > 0 ? [frame.subarray(frameLength)] : []
           if (flags & 0x02) {
             if (payload.length) {
               try {
