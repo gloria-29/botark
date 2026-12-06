@@ -54,6 +54,7 @@ export interface RoomTaskSnapshot {
 export interface DeriveRoomTasksOptions {
   speaker?: string
   error?: string
+  onlineBotIds?: ReadonlySet<string>
 }
 
 interface TrackedRoomTask extends RoomTask {
@@ -90,7 +91,11 @@ function taskPrompt(message: RoomMessage): string {
   return message.authorBotId ? stripFinalPrefix(body).trim() || body : body
 }
 
-function resolveAssignees(message: RoomMessage, room: CollabRoom): RoomMember[] {
+function resolveAssignees(
+  message: RoomMessage,
+  room: CollabRoom,
+  onlineBotIds?: ReadonlySet<string>
+): RoomMember[] {
   if (message.notice || isToolRequest(message.text)) return []
   if (isRoomFinalDeliverable(room, message)) return []
 
@@ -110,6 +115,11 @@ function resolveAssignees(message: RoomMessage, room: CollabRoom): RoomMember[] 
   }
 
   const isHuman = isHumanRoomMessage(message)
+  if (isHuman && room.coordinatorId) {
+    const coordinator = room.members.find((member) => member.botId === room.coordinatorId)
+    return coordinator ? [coordinator] : []
+  }
+
   const canRouteMentions =
     isHuman ||
     message.authorBotId === room.coordinatorId ||
@@ -120,18 +130,17 @@ function resolveAssignees(message: RoomMessage, room: CollabRoom): RoomMember[] 
     (member) => member.botId !== message.authorBotId
   )
   if (mentioned.length > 0) return mentioned
-  if (!isHuman) return []
+  if (!isHuman || room.mode !== 'auto') return []
 
-  if (room.coordinatorId) {
-    const coordinator = room.members.find((member) => member.botId === room.coordinatorId)
-    return coordinator ? [coordinator] : []
-  }
-  const first = room.members[0]
+  const first =
+    (onlineBotIds ? room.members.find((member) => onlineBotIds.has(member.botId)) : undefined) ??
+    room.members[0]
   return first ? [first] : []
 }
 
 function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomTaskSnapshot {
-  const goalMessage = room.messages.findLast(isHumanRoomMessage)
+  const lastHumanIndex = room.messages.findLastIndex(isHumanRoomMessage)
+  const goalMessage = lastHumanIndex >= 0 ? room.messages[lastHumanIndex] : undefined
   const goal = goalMessage?.text.trim() || room.brief.trim() || room.title
   const tasks: TrackedRoomTask[] = []
   const failures = new Map<string, string>()
@@ -217,7 +226,7 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
       }
     }
 
-    if (isRoomFinalDeliverable(room, message)) {
+    if (index > lastHumanIndex && isRoomFinalDeliverable(room, message)) {
       isFinal = true
       for (const task of tasks) {
         if (task.state === 'queued' || task.state === 'working') {
@@ -231,14 +240,14 @@ function computeRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions): RoomT
 
     if (message.authorBotId && !isToolRequest(message.text)) {
       const prompt = taskPrompt(message)
-      for (const assignee of resolveAssignees(message, room)) {
+      for (const assignee of resolveAssignees(message, room, opts.onlineBotIds)) {
         assign(assignee, message, index, prompt)
       }
       if (coordinator && message.authorBotId !== coordinator.botId) {
         assign(coordinator, message, index, taskPrompt(message))
       }
     } else if (isHumanRoomMessage(message)) {
-      for (const assignee of resolveAssignees(message, room)) {
+      for (const assignee of resolveAssignees(message, room, opts.onlineBotIds)) {
         assign(assignee, message, index, message.text.trim())
       }
     }
@@ -348,6 +357,7 @@ interface RoomTasksCacheEntry {
   mode: CollabRoom['mode']
   speaker: string | undefined
   error: string | undefined
+  onlineBotIds: ReadonlySet<string> | undefined
   snapshot: RoomTaskSnapshot
 }
 
@@ -356,6 +366,7 @@ const roomTasksCache = new WeakMap<CollabRoom, RoomTasksCacheEntry>()
 export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions = {}): RoomTaskSnapshot {
   const speaker = opts.speaker
   const error = opts.error
+  const onlineBotIds = opts.onlineBotIds
   const lastMessage = room.messages.at(-1)
   const cached = roomTasksCache.get(room)
   if (
@@ -373,12 +384,13 @@ export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions =
     cached.coordinatorId === room.coordinatorId &&
     cached.mode === room.mode &&
     cached.speaker === speaker &&
-    cached.error === error
+    cached.error === error &&
+    cached.onlineBotIds === onlineBotIds
   ) {
     return cached.snapshot
   }
 
-  const snapshot = computeRoomTasks(room, { speaker, error })
+  const snapshot = computeRoomTasks(room, { speaker, error, onlineBotIds })
   roomTasksCache.set(room, {
     messages: room.messages,
     messageCount: room.messages.length,
@@ -394,6 +406,7 @@ export function deriveRoomTasks(room: CollabRoom, opts: DeriveRoomTasksOptions =
     mode: room.mode,
     speaker,
     error,
+    onlineBotIds,
     snapshot
   })
   return snapshot

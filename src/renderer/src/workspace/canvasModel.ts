@@ -1,4 +1,5 @@
 import type { MuseApproval, PlatformId } from '@adapters/types'
+import { isOnlineAccountStatus } from '@/lib/sidebarCompat'
 import {
   isHumanRoomMessage,
   normalizeMentionName,
@@ -12,54 +13,110 @@ import { isRoomFinalDeliverable } from './roomTasks'
 
 export type NeedsYouKind = 'approval' | 'failed' | 'no-reply' | 'room-error' | 'unread' | 'final'
 
-export interface NeedsYouItem {
+interface NeedsYouBase {
   id: string
-  kind: NeedsYouKind
   priority: number
   title: string
   detail?: string
   at: number
-  botId?: string
-  roomId?: string
-  messageId?: string
-  accountId?: string
-  platformId?: PlatformId
-  approval?: MuseApproval
 }
 
-export interface WorkingItem {
+export type NeedsYouItem =
+  | (NeedsYouBase & {
+      kind: 'approval'
+      accountId: string
+      platformId: PlatformId
+      approval: MuseApproval
+      botId?: string
+      roomId?: never
+      messageId?: never
+    })
+  | (NeedsYouBase & {
+      kind: 'failed' | 'no-reply'
+      botId: string
+      messageId: string
+      accountId: string
+      platformId: PlatformId
+      roomId?: never
+      approval?: never
+    })
+  | (NeedsYouBase & {
+      kind: 'unread'
+      botId: string
+      messageId?: string
+      accountId: string
+      platformId: PlatformId
+      roomId?: never
+      approval?: never
+    })
+  | (NeedsYouBase & {
+      kind: 'room-error'
+      roomId: string
+      messageId?: string
+      botId?: never
+      accountId?: never
+      platformId?: never
+      approval?: never
+    })
+  | (NeedsYouBase & {
+      kind: 'final'
+      roomId: string
+      messageId: string
+      botId?: string
+      platformId?: PlatformId
+      accountId?: never
+      approval?: never
+    })
+
+interface WorkingItemBase {
   id: string
-  targetKind: 'bot' | 'room'
-  targetId: string
   name: string
-  platformId?: PlatformId
-  botIds: string[]
   statusText: string
   detail?: string
-  progress?: { current: number; total: number }
-  toolName?: string
   busy: boolean
 }
 
+export type WorkingItem =
+  | (WorkingItemBase & {
+      targetKind: 'bot'
+      targetId: string
+      botId: string
+      platformId: PlatformId
+      toolName?: string
+    })
+  | (WorkingItemBase & {
+      targetKind: 'room'
+      targetId: string
+      roomId: string
+      platformId?: PlatformId
+      speakerBotId?: string
+      progress?: { current: number; total: number }
+    })
+
 export type ArtifactKind = 'final' | 'document' | 'code' | 'image' | 'file' | 'html'
 
-export interface ArtifactItem {
+interface ArtifactBase {
   id: string
-  kind: ArtifactKind
   title: string
   previewText?: string
-  language?: string
-  code?: string
-  html?: string
-  media?: ChatMediaPart[]
-  botId?: string
-  roomId?: string
   messageId: string
   authorBotId?: string
   authorName: string
   platformId?: PlatformId
   createdAt: number
 }
+
+type ArtifactSource =
+  | { sourceKind: 'chat'; botId: string; roomId?: never }
+  | { sourceKind: 'room'; roomId: string; botId?: never }
+
+type ArtifactPayload =
+  | { kind: 'final' | 'document'; previewText?: string; language?: never; code?: never; html?: never; media?: ChatMediaPart[] }
+  | { kind: 'code'; previewText?: string; language?: string; code: string; html?: never; media?: never }
+  | { kind: 'html'; previewText?: string; html: string; language?: never; code?: never; media?: never }
+  | { kind: 'image' | 'file'; previewText?: string; media: [ChatMediaPart, ...ChatMediaPart[]]; language?: never; code?: never; html?: never }
+
+export type ArtifactItem = ArtifactBase & ArtifactSource & ArtifactPayload
 
 export interface CanvasSummary {
   needsYouCount: number
@@ -301,14 +358,18 @@ function isSupersededDirectTurn(recent: readonly ChatMessage[], failedIndex: num
 export function collectNeedsYou(input: CollectNeedsYouInput): NeedsYouItem[] {
   const items: NeedsYouItem[] = []
   const botsWithActiveFailure = new Set<string>()
+  const seenApprovals = new Set<string>()
 
   for (const entry of input.approvals ?? []) {
     const status = entry.approval.status.trim().toLowerCase()
     if (TERMINAL_APPROVAL_STATUSES.has(status)) continue
+    const approvalKey = `${entry.accountId}:${entry.approval.id}`
+    if (seenApprovals.has(approvalKey)) continue
+    seenApprovals.add(approvalKey)
     const botId = entry.botId ?? input.bots.find((bot) => bot.accountIds.includes(entry.accountId))?.id
     const detail = entry.approval.detail ?? entry.approval.reason
     items.push({
-      id: `approval:${entry.accountId}:${entry.approval.id}`,
+      id: `approval:${approvalKey}`,
       kind: 'approval',
       priority: 0,
       title: entry.approval.title,
@@ -324,23 +385,27 @@ export function collectNeedsYou(input: CollectNeedsYouInput): NeedsYouItem[] {
   for (const bot of input.bots) {
     const chatMessages = input.messages[bot.id] ?? []
     const recent = chatMessages.slice(-DIRECT_SCAN_LIMIT)
+    let latestActiveFailure: ChatMessage | undefined
     for (let i = 0; i < recent.length; i++) {
       const message = recent[i]!
       if (message.role !== 'user' || (message.delivery !== 'failed' && message.delivery !== 'no-reply')) continue
       if (isSupersededDirectTurn(recent, i)) continue
-      const kind = message.delivery
-      const preview = snippet(message.text)
-      const detail = [message.error, preview].filter(Boolean).join(' · ')
+      latestActiveFailure = message
+    }
+    if (latestActiveFailure && (latestActiveFailure.delivery === 'failed' || latestActiveFailure.delivery === 'no-reply')) {
+      const kind = latestActiveFailure.delivery
+      const preview = snippet(latestActiveFailure.text)
+      const detail = [latestActiveFailure.error, preview].filter(Boolean).join(' · ')
       items.push({
-        id: `${kind}:${message.id}`,
+        id: `${kind}:${latestActiveFailure.id}`,
         kind,
         priority: kind === 'failed' ? 1 : 2,
         title: kind === 'failed' ? 'Message not sent' : 'Delivered, but no reply',
         ...(detail ? { detail } : {}),
-        at: message.createdAt,
+        at: latestActiveFailure.createdAt,
         botId: bot.id,
-        messageId: message.id,
-        accountId: message.accountId,
+        messageId: latestActiveFailure.id,
+        accountId: latestActiveFailure.accountId,
         platformId: bot.platformId
       })
       botsWithActiveFailure.add(bot.id)
@@ -466,9 +531,9 @@ export function collectWorkingNow(input: CollectWorkingNowInput): WorkingItem[] 
       id: `bot:${bot.id}`,
       targetKind: 'bot',
       targetId: bot.id,
+      botId: bot.id,
       name: bot.name,
       platformId: bot.platformId,
-      botIds: [bot.id],
       statusText,
       ...(detail ? { detail } : {}),
       ...(toolName ? { toolName } : {}),
@@ -492,9 +557,9 @@ export function collectWorkingNow(input: CollectWorkingNowInput): WorkingItem[] 
       id: `room:${room.id}`,
       targetKind: 'room',
       targetId: room.id,
+      roomId: room.id,
       name: room.title,
-      ...(member ? { platformId: member.platform } : {}),
-      botIds: member ? [member.botId] : [],
+      ...(member ? { platformId: member.platform, speakerBotId: member.botId } : {}),
       statusText: `@${speaker}…`,
       ...(detail ? { detail } : {}),
       ...(progress ? { progress: { current: progress.turn, total: progress.limit } } : {}),
@@ -519,26 +584,27 @@ function codeBlockTitle(messageText: string, fence: ScannedFence): string {
   return fence.language ? `${fence.language} code` : firstMeaningfulLine(fence.code) ?? 'Code block'
 }
 
+type MediaArtifactContext = Omit<ArtifactBase, 'id' | 'title' | 'previewText'> & ArtifactSource
+
 function pushMediaArtifacts(
   media: readonly ChatMediaPart[] | undefined,
-  context: Omit<ArtifactItem, 'id' | 'kind' | 'title' | 'media'>,
+  context: MediaArtifactContext,
   idPrefix: string,
   textPreview?: string
 ): ArtifactItem[] {
   if (!media?.length) return []
   const result: ArtifactItem[] = []
   for (const kind of ['image', 'file'] as const) {
-    const parts = media.filter((part) => part.kind === kind)
-    if (!parts.length) continue
-    const first = parts[0]!
+    const [first, ...rest] = media.filter((part) => part.kind === kind)
+    if (!first) continue
     const base = mediaBaseName(first)
     result.push({
       ...context,
       id: `${idPrefix}:media:${kind}`,
       kind,
-      title: parts.length > 1 ? `${base} (+${parts.length - 1})` : base,
+      title: rest.length > 0 ? `${base} (+${rest.length})` : base,
       ...(textPreview ? { previewText: textPreview } : {}),
-      media: [...parts]
+      media: [first, ...rest]
     })
   }
   return result
@@ -546,13 +612,14 @@ function pushMediaArtifacts(
 
 function extractDirectArtifacts(message: ChatMessage, bot: Bot | undefined): ArtifactItem[] {
   const context = {
+    sourceKind: 'chat',
     botId: message.botId,
     messageId: message.id,
     authorBotId: message.botId,
     authorName: bot?.name ?? message.botId,
     ...(bot ? { platformId: bot.platformId } : {}),
     createdAt: message.createdAt
-  }
+  } satisfies MediaArtifactContext
   const items: ArtifactItem[] = []
 
   for (const widget of message.richWidgets ?? []) {
@@ -617,13 +684,14 @@ function extractDirectArtifacts(message: ChatMessage, bot: Bot | undefined): Art
 function extractRoomArtifacts(room: CollabRoom, message: RoomMessage): ArtifactItem[] {
   const member = room.members.find((candidate) => candidate.botId === message.authorBotId)
   const context = {
+    sourceKind: 'room',
     roomId: room.id,
     messageId: message.id,
     ...(message.authorBotId ? { authorBotId: message.authorBotId } : {}),
     authorName: message.author,
     ...(member ? { platformId: member.platform } : {}),
     createdAt: message.createdAt ?? 0
-  }
+  } satisfies MediaArtifactContext
   const items: ArtifactItem[] = []
   const body = stripFinalPrefix(message.text).trim()
   const preview = snippet(body)
@@ -634,8 +702,7 @@ function extractRoomArtifacts(room: CollabRoom, message: RoomMessage): ArtifactI
       id: `final:${room.id}:${message.id}`,
       kind: 'final',
       title: deriveTitle(body, room.title),
-      ...(preview ? { previewText: preview } : {}),
-      ...(message.media?.length ? { media: [...message.media] } : {})
+      ...(preview ? { previewText: preview } : {})
     })
   } else if (isSubstantialMarkdown(body)) {
     items.push({
@@ -725,7 +792,7 @@ export function summarizeCanvas(input: {
   let onlineAccounts = 0
   let errorAccounts = 0
   for (const account of Object.values(input.accounts)) {
-    if (account.status === 'online' || account.status === 'busy' || account.status === 'attention') onlineAccounts++
+    if (isOnlineAccountStatus(account.status)) onlineAccounts++
     else if (account.status === 'error') errorAccounts++
   }
   return {
@@ -751,15 +818,55 @@ function shallowEqualInputs(a: object, b: object): boolean {
   return true
 }
 
+function isIdentifiedArray(value: unknown): value is readonly { id: string }[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => typeof item === 'object' && item !== null && 'id' in item && typeof Reflect.get(item, 'id') === 'string')
+  )
+}
+
+function reconcileItems<T extends { id: string }>(prev: readonly T[], next: readonly T[]): T[] {
+  const prevById = new Map(prev.map((item) => [item.id, item]))
+  let changed = prev.length !== next.length
+  const merged = next.map((item, index) => {
+    const candidate = prevById.get(item.id)
+    if (candidate && shallowEqualInputs(candidate, item)) {
+      if (prev[index] !== candidate) changed = true
+      return candidate
+    }
+    changed = true
+    return item
+  })
+  return changed ? merged : [...prev]
+}
+
+function reconcileOutput<T>(prev: T, next: T): T {
+  if (Array.isArray(prev) && Array.isArray(next) && isIdentifiedArray(prev) && isIdentifiedArray(next)) {
+    const merged: unknown[] = reconcileItems(prev, next)
+    return (merged.length === next.length && merged.every((item, i) => item === next[i]) ? next : merged) as T
+  }
+  if (
+    typeof prev === 'object' && prev !== null && !Array.isArray(prev) &&
+    typeof next === 'object' && next !== null && !Array.isArray(next) &&
+    shallowEqualInputs(prev, next)
+  ) {
+    return prev
+  }
+  return next
+}
+
 export function memoizeWorkspaceSelector<Input extends object, Output>(
   compute: (input: Input) => Output
 ): (input: Input) => Output {
   let lastInput: Input | undefined
   let lastOutput: Output
+  let hasRun = false
   return (input: Input): Output => {
-    if (lastInput !== undefined && shallowEqualInputs(lastInput, input)) return lastOutput
-    lastOutput = compute(input)
+    if (hasRun && lastInput !== undefined && shallowEqualInputs(lastInput, input)) return lastOutput
+    const next = compute(input)
+    lastOutput = hasRun ? reconcileOutput(lastOutput, next) : next
     lastInput = input
+    hasRun = true
     return lastOutput
   }
 }

@@ -163,7 +163,7 @@ describe('collectNeedsYou', () => {
     expect(items[0]).toMatchObject({ kind: 'failed', messageId: 'latest-failed', at: 70 })
   })
 
-  it('keeps an earlier failure when the newer turn also failed or is still sending', () => {
+  it('surfaces only the latest failure in a retry streak and keeps a prior failure while a new turn is still sending', () => {
     const failedTwice = collectNeedsYou({
       bots: [bot('muse')],
       accounts: {},
@@ -176,7 +176,7 @@ describe('collectNeedsYou', () => {
       rooms: [],
       roomErrors: {}
     })
-    expect(failedTwice.map((item) => item.messageId)).toEqual(['f2', 'f1'])
+    expect(failedTwice.map((item) => item.messageId)).toEqual(['f2'])
 
     const whileSending = collectNeedsYou({
       bots: [bot('muse')],
@@ -368,7 +368,7 @@ describe('collectWorkingNow', () => {
       targetId: target.id,
       name: 'Research Room',
       platformId: 'grok',
-      botIds: ['dot'],
+      speakerBotId: 'dot',
       statusText: '@Dot…',
       detail: 'Drafting comparison table',
       progress: { current: 2, total: 6 },
@@ -557,9 +557,10 @@ describe('collectArtifacts and filterArtifacts', () => {
         id: '1',
         kind: 'code',
         title: 'Auth helper',
+        sourceKind: 'chat',
+        botId: 'muse',
         language: 'ts',
         code: 'export function login() {}',
-        botId: 'muse',
         authorBotId: 'muse',
         authorName: 'Muse',
         messageId: 'm1',
@@ -569,8 +570,9 @@ describe('collectArtifacts and filterArtifacts', () => {
         id: '2',
         kind: 'final',
         title: 'Auth Review',
-        previewText: 'Security review of login flow',
+        sourceKind: 'room',
         roomId: 'room-1',
+        previewText: 'Security review of login flow',
         authorBotId: 'dot',
         authorName: 'Dot',
         messageId: 'm2',
@@ -580,7 +582,9 @@ describe('collectArtifacts and filterArtifacts', () => {
         id: '3',
         kind: 'image',
         title: 'chart.png',
+        sourceKind: 'chat',
         botId: 'muse',
+        media: [{ kind: 'image', path: '/tmp/chart.png', name: 'chart.png' }],
         authorBotId: 'muse',
         authorName: 'Muse',
         messageId: 'm3',
@@ -610,13 +614,13 @@ describe('summarizeCanvas', () => {
   it('counts canvas items and connected vs error accounts', () => {
     const summary = summarizeCanvas({
       needsYou: [
-        { id: '1', kind: 'approval', priority: 0, title: 'Approve', at: 0 }
+        { id: '1', kind: 'approval', priority: 0, title: 'Approve', at: 0, accountId: 'a1', platformId: 'meta-muse', approval: approval('ap1') }
       ],
       working: [
-        { id: 'bot:muse', targetKind: 'bot', targetId: 'muse', name: 'Muse', botIds: ['muse'], statusText: 'Typing…', busy: true }
+        { id: 'bot:muse', targetKind: 'bot', targetId: 'muse', botId: 'muse', platformId: 'meta-muse', name: 'Muse', statusText: 'Typing…', busy: true }
       ],
       artifacts: [
-        { id: 'a1', kind: 'code', title: 'x', messageId: 'm1', authorName: 'Muse', createdAt: 1 }
+        { id: 'a1', kind: 'code', title: 'x', sourceKind: 'chat', botId: 'muse', code: 'const x = 1', messageId: 'm1', authorName: 'Muse', createdAt: 1 }
       ],
       accounts: {
         a1: account('a1', 'online'),
@@ -649,5 +653,63 @@ describe('memoizeWorkspaceSelector', () => {
     const changed = selector({ bots, filter: 'unread' })
     expect(changed).not.toBe(first)
     expect(changed).toEqual(['unread:muse'])
+  })
+
+  it('preserves unchanged row references by id when a sibling bot updates', () => {
+    const bots = [bot('muse', { unread: 2 }), bot('dot', { unread: 1 })]
+    const messages = {
+      muse: [chatMessage('m1', 'muse', 'bot', 'Muse reply', 100)],
+      dot: [chatMessage('d1', 'dot', 'bot', 'Dot reply', 200)]
+    }
+    const selector = memoizeWorkspaceSelector(collectNeedsYou)
+    const first = selector({ bots, accounts: {}, messages, rooms: [], roomErrors: {} })
+    const second = selector({
+      bots: [...bots],
+      accounts: {},
+      messages: { ...messages, dot: [...messages.dot!, chatMessage('d2', 'dot', 'bot', 'Dot reply 2', 300)] },
+      rooms: [],
+      roomErrors: {}
+    })
+    expect(second).not.toBe(first)
+    expect(second.find((item) => item.botId === 'muse')).toBe(first.find((item) => item.botId === 'muse'))
+    expect(second.find((item) => item.botId === 'dot')).not.toBe(first.find((item) => item.botId === 'dot'))
+  })
+})
+
+describe('canvas graft edge cases', () => {
+  it('deduplicates repeated approval events and collapses a retry streak to the latest failure', () => {
+    const items = collectNeedsYou({
+      bots: [bot('muse')],
+      accounts: {},
+      messages: {
+        muse: [
+          chatMessage('u1', 'muse', 'user', 'Try 1', 100, { delivery: 'failed' }),
+          chatMessage('u2', 'muse', 'user', 'Try 2', 200, { delivery: 'failed' })
+        ]
+      },
+      rooms: [],
+      roomErrors: {},
+      approvals: [
+        { accountId: 'acct-muse', platformId: 'meta-muse', approval: approval('ap1') },
+        { accountId: 'acct-muse', platformId: 'meta-muse', approval: approval('ap1') }
+      ]
+    })
+    expect(items.map((item) => item.kind)).toEqual(['approval', 'failed'])
+    expect(items[1]).toMatchObject({ messageId: 'u2' })
+  })
+
+  it('skips [TOOL] request messages when extracting room artifacts', () => {
+    const items = collectArtifacts({
+      bots: [],
+      messages: {},
+      rooms: [
+        room({
+          messages: [
+            { id: 't1', author: 'Muse', authorBotId: 'muse', text: '[TOOL] {"name":"write","args":{"code":"```ts\\nconst x = 1\\n```"}}' }
+          ]
+        })
+      ]
+    })
+    expect(items).toEqual([])
   })
 })

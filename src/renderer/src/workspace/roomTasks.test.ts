@@ -43,9 +43,10 @@ describe('deriveRoomTasks', () => {
     expect(deriveRoomTasks(room({ brief: 'Stored brief' })).goal).toBe('Stored brief')
   })
 
-  it('uses the latest human message as the goal and assigns a plain manual brief to the first member', () => {
+  it('uses the latest human message as the goal and assigns an unmentioned auto brief to the first member', () => {
     const snapshot = deriveRoomTasks(
       room({
+        mode: 'auto',
         brief: 'Original brief',
         messages: [
           human('m1', 'First brief'),
@@ -315,6 +316,7 @@ describe('deriveRoomTasks', () => {
   it('resets isFinal when a new human brief starts after an earlier final', () => {
     const snapshot = deriveRoomTasks(
       room({
+        mode: 'auto',
         messages: [
           human('m1', 'First brief'),
           { ...botPost('m2', 'muse', 'Muse', '[FINAL]\nFirst answer', 210), final: true },
@@ -435,5 +437,66 @@ describe('deriveRoomTasks', () => {
     const snapshot = structuredClone(target)
     deriveRoomTasks(target, { speaker: 'Dot', error: 'boom' })
     expect(target).toEqual(snapshot)
+  })
+
+  it('routes human briefs in coordinator rooms to the coordinator first, matching submitBrief', () => {
+    const snapshot = deriveRoomTasks(
+      room({
+        coordinatorId: 'muse',
+        mode: 'auto',
+        messages: [human('m1', '@Dot check dates')]
+      })
+    )
+    expect(snapshot.tasks).toHaveLength(1)
+    expect(snapshot.tasks[0]).toMatchObject({ assigneeBotId: 'muse', state: 'queued' })
+    expect(snapshot.members.map((m) => [m.botId, m.state])).toEqual([
+      ['muse', 'waiting'],
+      ['dot', 'idle']
+    ])
+  })
+
+  it('does not invent a task for an unmentioned manual room brief, matching submitBrief rejection', () => {
+    const snapshot = deriveRoomTasks(
+      room({
+        mode: 'manual',
+        messages: [human('m1', 'Please review this without mentions')]
+      })
+    )
+    expect(snapshot.goal).toBe('Please review this without mentions')
+    expect(snapshot.tasks).toEqual([])
+    expect(snapshot.counts).toEqual({ open: 0, working: 0, done: 0, failed: 0, total: 0 })
+    expect(snapshot.members.map((m) => m.state)).toEqual(['idle', 'idle'])
+  })
+
+  it('assigns unmentioned auto-room briefs to the first online member when onlineBotIds is provided', () => {
+    const snapshot = deriveRoomTasks(
+      room({
+        mode: 'auto',
+        members: [member('muse', 'Muse'), member('dot', 'Dot'), member('hark', 'Hark')],
+        messages: [human('m1', 'Summarize launch status')]
+      }),
+      { onlineBotIds: new Set(['dot', 'hark']) }
+    )
+    expect(snapshot.tasks).toHaveLength(1)
+    expect(snapshot.tasks[0]).toMatchObject({ assigneeBotId: 'dot', state: 'queued' })
+  })
+
+  it('ignores stale final flags from earlier rounds when a newer human brief starts', () => {
+    const snapshot = deriveRoomTasks(
+      room({
+        mode: 'auto',
+        messages: [
+          human('m1', 'First brief'),
+          { ...botPost('m2', 'muse', 'Muse', '[FINAL]\nFirst answer', 210), final: true },
+          human('m3', '@Muse @Dot second brief', 220)
+        ]
+      })
+    )
+    expect(snapshot.isFinal).toBe(false)
+    expect(snapshot.tasks.map((task) => [task.assigneeBotId, task.state])).toEqual([
+      ['muse', 'done'],
+      ['muse', 'queued'],
+      ['dot', 'queued']
+    ])
   })
 })
