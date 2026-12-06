@@ -2,12 +2,15 @@ import type { MuseApproval, MuseApprovalOption, PlatformId } from '@adapters/typ
 import type { NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
 import {
   extractFirstHeading,
+  stripMarkdownForPreview,
   type ArtifactItem,
   type CanvasSummary,
   type NeedsYouItem
 } from '@/workspace/canvasModel'
 import type { CollabRoom } from '@/rooms/model'
 import type { Bot, BotAccount } from '@/types'
+
+export { stripMarkdownForPreview }
 
 export type CanvasLens = 'overview' | 'artifacts'
 
@@ -135,27 +138,6 @@ export function resolveArtifactSourceName(
     return bots.find((bot) => bot.id === artifact.botId)?.name ?? artifact.authorName
   }
   return rooms.find((room) => room.id === artifact.roomId)?.title ?? artifact.authorName
-}
-
-export function stripMarkdownForPreview(markdown: string): string {
-  return markdown
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/~~~[\s\S]*?~~~/g, ' ')
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/^\s{0,3}>\s?/gm, '')
-    .replace(/^\s*[-*+]\s+/gm, '')
-    .replace(/^\s*\d+\.\s+/gm, '')
-    .replace(/(\*\*|__)(.*?)\1/g, '$2')
-    .replace(/(\*|_)(.*?)\1/g, '$2')
-    .replace(/~~(.*?)~~/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\|/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
 }
 
 export function resolveArtifactAgentId(

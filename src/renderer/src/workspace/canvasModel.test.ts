@@ -712,4 +712,30 @@ describe('canvas graft edge cases', () => {
     })
     expect(items).toEqual([])
   })
+
+  it('strips markdown syntax from Needs-you and Working-now detail snippets', () => {
+    const [unread] = collectNeedsYou({
+      bots: [bot('muse', { unread: 1 })],
+      accounts: {},
+      messages: {
+        muse: [chatMessage('m1', 'muse', 'bot', '## 本周周报\n\n- **核心贡献**：提升 `58%`，详见 [报告](https://example.com)', 100)]
+      },
+      rooms: [],
+      roomErrors: {}
+    })
+    expect(unread?.detail).toBe('本周周报 核心贡献：提升 58%，详见 报告')
+
+    const [working] = collectWorkingNow({
+      bots: [bot('muse')],
+      accounts: {},
+      messages: { muse: [chatMessage('u1', 'muse', 'user', '**Review** `src/app.ts`', 100)] },
+      typing: { muse: true },
+      activity: {},
+      rooms: [],
+      speakers: {},
+      turnProgress: {},
+      liveReplies: {}
+    })
+    expect(working?.detail).toBe('Review src/app.ts')
+  })
 })

@@ -2,6 +2,13 @@
 
 All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Unified Workspace Canvas**: a visual home base (`⇧⌘W` / `Ctrl+Shift+W`, sidebar **Workspace** entry, or Command Palette) that brings every agent and room into one view. **Overview** combines a quick-brief composer (send to any bot or room), a ranked **Needs you** queue (pending platform approvals with inline Allow/Deny, failed or unanswered turns, room errors, unread replies, and latest `[FINAL]` deliverables), live **Working now** cards with turn progress and Stop controls, and an account health card with one-click reconnect. **Artifacts** is a searchable, filterable card gallery of documents, final deliverables, code blocks, HTML pages, images, and files produced across direct chats and rooms, each linking back to its exact source message.
+- **Room Goal & Task strip and live member status**: collaboration rooms show a collapsible goal bar above the transcript with a live task checklist derived from the room transcript (`@mentions`, `[HANDOFF]`, coordinator delegation and return, failures, and `[FINAL]` completion). Clicking a task jumps to its message. The room inspector's member list now shows each member's live task state and a Coordinator badge.
+
 ## [0.18.0] - 2026-11-30
 
 ### Added

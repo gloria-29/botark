@@ -128,6 +128,16 @@ Put your sharpest agents in the same room — let **Grok** review architecture, 
       Optionally connect a Slack App (<code>xapp-</code> + <code>xoxb-</code>) over outbound WebSocket — no public webhook URL or cloud relay required. Map Slack channels or threads directly into Collaboration Rooms.
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🗔 Unified Workspace Canvas (<code>⇧⌘W</code>)</h4>
+      Open <b>Workspace</b> in the sidebar to see everything across all platforms in one place: a ranked <b>Needs you</b> queue with inline approvals, failed deliveries, unread replies, and room finals; live <b>Working now</b> cards with progress and Stop; a quick-brief box to dispatch any bot or room; and an account health panel with one-click reconnect.
+    </td>
+    <td width="50%" valign="top">
+      <h4>🎯 Room Goal Strip &amp; Artifacts Gallery</h4>
+      Every Collaboration Room shows a live <b>Goal &amp; Task strip</b> tracking who is working, queued, done, or blocked, plus live member status in the inspector. Switch to the <b>Artifacts</b> lens to browse documents, code, HTML, images, and final deliverables across all chats, and jump straight back to their source message.
+    </td>
+  </tr>
 </table>
 
 <table>
@@ -245,6 +255,7 @@ If the portable location is read-only, BotArk logs a warning and falls back to t
 | `⌘K` / `Ctrl+K` | Open **Command Palette** to search bots, rooms, groups, messages, and actions |
 | `⌘N` / `Ctrl+N` | Add a new bot, connect an account, or create a Collaboration Room |
 | `⌘I` / `Ctrl+I` | Show or hide the right-side workbench / room inspector |
+| `⇧⌘W` / `Ctrl+Shift+W` | Open or close the **Workspace Canvas** (Needs you, Working now, and Artifacts) |
 | `⌘[` · `⌘]` / `Ctrl+[` · `Ctrl+]` | Jump to the previous / next bot in the sidebar |
 
 ---
@@ -280,7 +291,8 @@ Interested in contributing or adding another agent platform? See [**CONTRIBUTING
 - [x] **Scoped Local Workspace & Approval-Gated MCP Hub**: Allowlisted `@file` / `@folder` injection, custom `mcpServers` JSON, and per-call human approval.
 - [x] **Native iOS & Android Apps**: Standalone 6-platform mobile mode + zero-server LAN/Tailscale QR sync & encrypted offline bundles.
 - [ ] **Claude Duet Integration**: Native adapter & right-side workbench support for Anthropic's **Claude Duet** (proactive tasks, approvals, cloud VM files, memories & skills).
-- [ ] **Unified Cross-Platform Inbox & Triggers**: Global approval queue and cross-agent scheduled pipelines across rooms and local workspaces.
+- [x] **Unified Workspace Canvas & Cross-Platform Inbox**: Global approval queue, ranked Needs-you inbox, live Working-now cards, room goal/task strip, and cross-agent Artifacts gallery (`⇧⌘W`).
+- [ ] **Cross-Agent Scheduled Pipelines**: Unified visual builder for cross-agent scheduled pipelines across rooms and local workspaces.
 
 ---
 
