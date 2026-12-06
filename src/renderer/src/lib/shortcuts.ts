@@ -23,9 +23,9 @@ export function openSettingsFromMenu(): void {
 }
 
 /** "⌘K" on macOS, "Ctrl+K" elsewhere. */
-export function shortcutLabel(key: string, { alt = false }: { alt?: boolean } = {}): string {
-  if (isMac) return `${alt ? '⌥' : '⌘'}${key}`
-  return `${alt ? 'Alt' : 'Ctrl'}+${key}`
+export function shortcutLabel(key: string, { alt = false, shift = false }: { alt?: boolean; shift?: boolean } = {}): string {
+  if (isMac) return `${shift ? '⇧' : ''}${alt ? '⌥' : ''}⌘${key}`
+  return `${alt ? 'Alt+' : ''}${shift ? 'Shift+' : ''}Ctrl+${key}`.replace('Alt+Shift+Ctrl', 'Ctrl+Alt+Shift')
 }
 
 function isEditable(target: EventTarget | null): boolean {
@@ -34,7 +34,7 @@ function isEditable(target: EventTarget | null): boolean {
 
 /**
  * App-wide keys:
- * ⌘F find in conversation · ⌘K search · ⌘N new bot · ⌘I details · ⌘1–9 jump to a bot · ⌥↑/⌥↓ previous/next bot.
+ * ⌘F find in conversation · ⌘K search · ⌘N new bot · ⌘I details · ⌘⇧W workspace canvas · ⌘1–9 jump to a bot · ⌥↑/⌥↓ previous/next bot.
  * Dialogs own the keyboard while open. The palette can also close with ⌘K.
  */
 export function useGlobalShortcuts(): void {
@@ -55,7 +55,11 @@ export function useGlobalShortcuts(): void {
       }
       if (document.querySelector('[role="dialog"][data-state="open"]')) return
 
-      if (plainMod && key === 'f') {
+      if (mod && !event.altKey && event.shiftKey && key === 'w') {
+        event.preventDefault()
+        if (store.canvasOpen) store.closeCanvas()
+        else store.openCanvas()
+      } else if (plainMod && key === 'f') {
         if (openTranscriptSearch()) event.preventDefault()
       } else if (plainMod && key === 'n') {
         event.preventDefault()

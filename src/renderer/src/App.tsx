@@ -23,6 +23,7 @@ const RoomInspectorPanel = lazy(() =>
   import('@/rooms/RoomInspectorPanel').then(({ RoomInspectorPanel }) => ({ default: RoomInspectorPanel }))
 )
 const InfoPanel = lazy(() => import('@/components/info/InfoPanel').then(({ InfoPanel }) => ({ default: InfoPanel })))
+const WorkspaceCanvas = lazy(() => import('@/components/canvas/WorkspaceCanvas').then(({ WorkspaceCanvas }) => ({ default: WorkspaceCanvas })))
 const AddBotDialog = lazy(() => import('@/components/add-bot/AddBotDialog').then(({ AddBotDialog }) => ({ default: AddBotDialog })))
 const OnboardingDialog = lazy(() =>
   import('@/components/onboarding/OnboardingGuide').then(({ OnboardingDialog }) => ({ default: OnboardingDialog }))
@@ -44,6 +45,7 @@ function OnDemandMount({ open, children }: { open: boolean; children: ReactNode 
 export default function App() {
   usePrefsStore((s) => s.locale)
   const settingsOpen = useBotStore((s) => s.settingsOpen)
+  const canvasOpen = useBotStore((s) => s.canvasOpen)
   const addBotOpen = useBotStore((s) => s.addBotOpen)
   const onboardingOpen = useBotStore((s) => s.onboardingOpen)
   const libraryOpen = usePromptStore((s) => s.libraryOpen)
@@ -51,10 +53,11 @@ export default function App() {
   const selectedBotId = useBotStore((s) => s.selectedBotId)
   const activeRoom = useRooms((s) => s.rooms.find((r) => r.id === selectedBotId))
   const roomSelected = selectedBotId === 'room-create' || Boolean(activeRoom)
-  // Details slide open next to a selected bot or active collaboration room (and not while in Settings).
+  // Details slide open next to a selected bot or active collaboration room (and not while in Settings or Canvas).
   const infoOpen = useBotStore(
     (s) =>
       !s.settingsOpen &&
+      !s.canvasOpen &&
       s.infoPanelOpen &&
       (s.bots.some((b) => b.id === s.selectedBotId) || Boolean(activeRoom))
   )
@@ -241,9 +244,13 @@ export default function App() {
           asideOpen={infoOpen}
           sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
           main={
-            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : selectedBotId}>
+            <ErrorBoundary surface={settingsOpen ? desktopCopy("管理控制台", "Management Console") : desktopCopy("对话区", "Conversation")} resetKey={settingsOpen ? 'settings' : canvasOpen ? 'canvas' : selectedBotId}>
               <Suspense fallback={null}>
-                {settingsOpen ? <SettingsView /> : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
+                {settingsOpen ? <SettingsView /> : canvasOpen ? (
+                  <ErrorBoundary surface={desktopCopy("工作台", "Workspace")} resetKey="canvas">
+                    <WorkspaceCanvas />
+                  </ErrorBoundary>
+                ) : roomSelected && selectedBotId ? <RoomView key={selectedBotId} id={selectedBotId} /> : <ChatArea />}
               </Suspense>
             </ErrorBoundary>
           }

@@ -364,6 +364,7 @@ export const ZH: Record<string, string> = {
   "Restart": "重启",
   "Message {name}": "给{name}发消息",
   "Workspace": "工作区",
+  "Workspace canvas": "工作台",
   "Opening {name}…": "正在打开 {name}…",
   "{n} new messages": "{n} 条新消息",
   "Update {v} available — downloading…": "有新版本 {v}，正在下载…",

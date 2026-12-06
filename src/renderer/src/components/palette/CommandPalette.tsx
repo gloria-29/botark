@@ -1,7 +1,7 @@
 import { desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import * as RadixDialog from '@radix-ui/react-dialog'
-import { Globe, PanelRight, Pin, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Users, X } from 'lucide-react'
+import { Globe, LayoutGrid, PanelRight, Pin, Plus, RefreshCw, Search, ShieldCheck, Sparkles, Users, X } from 'lucide-react'
 import { focusChatMessage } from '@/components/chat/MessageList'
 import { getPlatformInspector } from '@/components/info/platformInspector'
 import { BotAvatar } from '@/components/ui/Avatar'
@@ -197,6 +197,13 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
     }
 
     const commands: Row[] = [
+      {
+        key: 'cmd:workspace',
+        title: t('Workspace canvas'),
+        hint: shortcutLabel('W', { shift: true }),
+        lead: <CommandIcon><LayoutGrid /></CommandIcon>,
+        run: () => useBotStore.getState().openCanvas()
+      },
       {
         key: 'cmd:prompts',
         title: t('Prompt library'),
