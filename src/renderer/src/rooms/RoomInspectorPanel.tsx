@@ -1,5 +1,5 @@
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { getPlatform } from '@adapters/platforms'
 import { adapterRegistry } from '@adapters/registry'
 import { ArrowRightLeft, ArrowUpRight, Pencil, RotateCcw, Trash2, UserMinus, X } from 'lucide-react'
@@ -21,8 +21,10 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useBotStore } from '@/store/botStore'
+import { deriveRoomTasks } from '@/workspace/roomTasks'
 import { roomRecipient, type CollabRoom } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
+import { collectOnlineBotIds, memberLiveStatusText } from './RoomGoalStrip'
 import { exportRoomMarkdownFile } from './roomExport'
 export { exportRoomMarkdownFile }
 import {
@@ -71,6 +73,15 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
 
   const otherRooms = allRooms.filter((r) => r.id !== room.id && !r.coordinatorId)
   const hermesAccount = room.members.find((m) => m.platform === 'hermes')?.accountId
+  const onlineBotIds = useMemo(() => collectOnlineBotIds(accounts, bots), [accounts, bots])
+  const taskSnapshot = useMemo(
+    () => deriveRoomTasks(room, { speaker, onlineBotIds }),
+    [room, speaker, onlineBotIds]
+  )
+  const memberStatusByBot = useMemo(
+    () => new Map(taskSnapshot.members.map((m) => [m.botId, m])),
+    [taskSnapshot]
+  )
 
   return (
     <>
@@ -188,6 +199,8 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                           : (acc?.status ?? 'offline')
                     const isSpeaking = speaker === m.name
                     const platform = getPlatform(m.platform)
+                    const memberTaskStatus = memberStatusByBot.get(m.botId)
+                    const liveStatusText = memberTaskStatus ? memberLiveStatusText(memberTaskStatus) : undefined
                     const isMoving = movingBotId === m.botId
                     const cannotRemove = Boolean(room.coordinatorId) || room.members.length <= 1
                     const eligibleTargets = otherRooms.filter(
@@ -228,11 +241,35 @@ export function RoomInspectorPanel({ room }: { room: CollabRoom }) {
                             ringClassName="ring-main"
                           />
                           <div className="min-w-0 flex-1">
-                            <p className="truncate text-[13px] font-medium text-ink">{m.name}</p>
+                            <div className="flex items-center gap-1.5">
+                              <p className="truncate text-[13px] font-medium text-ink">{m.name}</p>
+                              {memberTaskStatus?.role === 'coordinator' && (
+                                <span className="shrink-0 rounded-full bg-accent-50 px-1.5 py-0.5 text-[10px] font-medium text-accent-600">
+                                  {desktopCopy("管理员", "Coordinator")}
+                                </span>
+                              )}
+                            </div>
                             <p className="truncate text-[11px] text-ink-muted">
                               {platform.name}
                               {acc?.handle && acc.handle !== m.name ? ` · ${acc.handle}` : ''}
                             </p>
+                            {liveStatusText && (
+                              <p
+                                title={memberTaskStatus?.detail}
+                                className={cn(
+                                  'truncate text-[11px]',
+                                  memberTaskStatus?.state === 'working'
+                                    ? 'shimmer-text font-medium'
+                                    : memberTaskStatus?.state === 'failed'
+                                      ? 'text-status-error'
+                                      : memberTaskStatus?.state === 'done'
+                                        ? 'text-status-online-ink'
+                                        : 'text-ink-secondary'
+                                )}
+                              >
+                                {liveStatusText}
+                              </p>
+                            )}
                           </div>
                           <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
                             {bot && (

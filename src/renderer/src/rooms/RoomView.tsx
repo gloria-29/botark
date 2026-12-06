@@ -59,6 +59,7 @@ import {
   type RoomReference
 } from './model'
 import { RoomAvatarCluster } from './RoomAvatarCluster'
+import { RoomGoalStrip } from './RoomGoalStrip'
 import { exportRoomJsonFile, exportRoomMarkdownFile, NEW_ROOM_ID } from './roomExport'
 import {
   addRoom,
@@ -912,6 +913,7 @@ export function RoomView({ id }: { id: string }) {
       </PaneHeader>
 
       <TranscriptSearchBar conversationId={id} messages={room.messages} focusMessage={focusRoomMessage} />
+      <RoomGoalStrip room={room} />
       {error && (
         <div className="mx-auto mt-2 flex max-w-[780px] flex-wrap items-center gap-2 px-4">
           <p role="alert" className="text-[12.5px] text-status-error">
