@@ -864,6 +864,7 @@ function reconcileItems<T extends { id: string }>(prev: readonly T[], next: read
 function reconcileOutput<T>(prev: T, next: T): T {
   if (Array.isArray(prev) && Array.isArray(next) && isIdentifiedArray(prev) && isIdentifiedArray(next)) {
     const merged: unknown[] = reconcileItems(prev, next)
+    // Every element is either next[i] or an unchanged same-id item from prev at the same index.
     return (merged.length === next.length && merged.every((item, i) => item === next[i]) ? next : merged) as T
   }
   if (
