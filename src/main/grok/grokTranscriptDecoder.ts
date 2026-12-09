@@ -59,12 +59,27 @@ export function str(v: unknown): string {
   return typeof v === 'string' ? v : v == null ? '' : String(v)
 }
 
+const bodyDecoder = new TextDecoder()
+
+function decodeBase64Bytes(body: string): Uint8Array {
+  if (typeof Buffer === 'function') {
+    // Node's base64url decoder accepts both URL-safe and standard base64, padded or not.
+    return Buffer.from(body, 'base64url')
+  }
+  const normalized = body.includes('-') || body.includes('_')
+    ? body.replace(/-/g, '+').replace(/_/g, '/')
+    : body
+  const binary = atob(normalized)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
+}
+
 export function decodeTranscriptBody(raw: Record<string, unknown>): Record<string, unknown> {
   const body = raw['body']
   if (typeof body === 'string' && body.length > 0) {
     try {
-      const bytes = Uint8Array.from(atob(body.replace(/-/g, '+').replace(/_/g, '/')), (char) => char.charCodeAt(0))
-      const parsed = asObj(JSON.parse(new TextDecoder().decode(bytes)))
+      const parsed = asObj(JSON.parse(bodyDecoder.decode(decodeBase64Bytes(body))))
       if (parsed) return { ...parsed, ...raw }
     } catch {
       return raw
@@ -134,6 +149,7 @@ export function extractGrokRichWidgets(
   const entryId = str(e['id'] ?? e['entry_id'] ?? entryIdFallback ?? 'grok_rw')
   const msg = asObj(e['message'])
   const msgType = str(msg?.['type'] ?? e['type'])
+  if (!msg && !msgType) return undefined
   const out: MuseRichWidgetView[] = []
 
   // Visualization / HTML / Markdown canvas artifacts
@@ -251,10 +267,19 @@ export function extractGrokRichWidgets(
   return out.length > 0 ? out : undefined
 }
 
+const MEDIA_CONTAINER_KEYS: ReadonlyArray<readonly [string, string | undefined]> = [
+  ['attachments', undefined],
+  ['images', 'image/png'],
+  ['videos', 'video/mp4'],
+  ['media', undefined],
+  ['files', undefined],
+  ['artifacts', undefined]
+]
+
 export function extractGrokMedia(e: Record<string, unknown>): MuseMediaPartView[] | undefined {
   const msg = asObj(e['message'])
   const out: MuseMediaPartView[] = []
-  const seen = new Set<string>()
+  let seen: Set<string> | undefined
 
   const pushAtt = (att: Record<string, unknown>, fallbackMime?: string) => {
     const path = str(
@@ -276,7 +301,8 @@ export function extractGrokMedia(e: Record<string, unknown>): MuseMediaPartView[
         att['filePath'] ??
         att['file_path']
     ).trim()
-    if (!path || seen.has(path)) return
+    if (!path || seen?.has(path)) return
+    if (!seen) seen = new Set()
     seen.add(path)
     const name = str(
       att['name'] ??
@@ -321,15 +347,7 @@ export function extractGrokMedia(e: Record<string, unknown>): MuseMediaPartView[
     pushAtt(e)
   }
 
-  const containerKeys: Array<[string, string | undefined]> = [
-    ['attachments', undefined],
-    ['images', 'image/png'],
-    ['videos', 'video/mp4'],
-    ['media', undefined],
-    ['files', undefined],
-    ['artifacts', undefined]
-  ]
-  for (const [k, defMime] of containerKeys) {
+  for (const [k, defMime] of MEDIA_CONTAINER_KEYS) {
     for (const parent of [msg, e]) {
       const list = parent?.[k]
       if (!Array.isArray(list)) continue
@@ -351,7 +369,8 @@ export function extractGrokMedia(e: Record<string, unknown>): MuseMediaPartView[
       ? ((e['attachmentNames'] ?? e['attachment_names']) as unknown[]).map(str)
       : []
     paths.forEach((p, idx) => {
-      if (!p || seen.has(p)) return
+      if (!p || seen?.has(p)) return
+      if (!seen) seen = new Set()
       seen.add(p)
       const n = names[idx] || p.split('/').pop() || 'attachment'
       const mime = guessMediaMimeFromName(n || p)
@@ -380,9 +399,10 @@ export function extractGrokApproval(
   agentId: string,
   sessionId?: string
 ): { pending?: GrokPendingApprovalItem; settledKey?: string } {
-  const entryId = str(e['id'] ?? e['entry_id'] ?? e['entryId'])
   const msg = asObj(e['message'])
   const msgType = str(msg?.['type'] ?? e['type'])
+  if (!msg && !msgType) return {}
+  const entryId = str(e['id'] ?? e['entry_id'] ?? e['entryId'])
 
   // 1. Auto-review approval
   if (msgType === 'auto-review-approval' || msg?.['approval']) {

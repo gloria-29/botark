@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { safeStorage } from 'electron'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { closeAllLocalProxyBridges } from '../localProxyBridge'
 
 const dir = mkdtempSync(join(tmpdir(), 'bothub-proxy-'))
@@ -39,6 +40,7 @@ const {
   buildAccountProxyUrl,
   importProxyPool,
   listProxyPool,
+  loadAccountProxyUrl,
   loadProxyConfig,
   parseProxyLine,
   ProxyConfigUnreadableError,
@@ -263,5 +265,39 @@ describe('saved credentials and pool ownership', () => {
     expect(Object.values(poolRes).every((r) => r.ok)).toBe(true)
     expect(seenProxyUrls).toContain('socks5://u:p@10.0.0.1:1080')
     expect(seenProxyUrls).toContain('http://10.0.0.2:7890')
+  })
+})
+
+describe('account proxy read caching', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('decrypts once per stored ciphertext and picks up external file updates immediately', async () => {
+    const decryptSpy = vi.spyOn(safeStorage, 'decryptStringAsync')
+    await saveProxyConfig('cached-acc', { mode: 'http', host: 'one.example.com', port: 8080 })
+    decryptSpy.mockClear()
+
+    expect(await loadAccountProxyUrl('cached-acc')).toBe('http://one.example.com:8080')
+    expect(await loadAccountProxyUrl('cached-acc')).toBe('http://one.example.com:8080')
+    expect(decryptSpy).toHaveBeenCalledTimes(1)
+
+    // Simulate an external writer replacing the store file (same path, new inode + mtime).
+    const replacement = {
+      'cached-acc': { enc: Buffer.from(`ok:${JSON.stringify({ mode: 'http', host: 'two.example.com', port: 9090 })}`).toString('base64') }
+    }
+    const tmp = join(dir, 'external-proxy.json')
+    writeFileSync(tmp, JSON.stringify(replacement))
+    renameSync(tmp, join(dir, 'muse-account-proxy.json'))
+
+    expect(await loadAccountProxyUrl('cached-acc')).toBe('http://two.example.com:9090')
+    expect(decryptSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('still fails closed when encryption becomes unavailable after a cached read', async () => {
+    await saveProxyConfig('locked-acc', { mode: 'http', host: 'secure.example.com', port: 8080 })
+    expect(await loadProxyConfig('locked-acc')).toMatchObject({ host: 'secure.example.com' })
+    encryptionAvailable = false
+    await expect(loadProxyConfig('locked-acc')).rejects.toBeInstanceOf(ProxyConfigUnreadableError)
   })
 })

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   decodeTranscriptBody,
   parseGrokMessagingCard,
@@ -10,6 +10,28 @@ function b64Json(obj: unknown): string {
 }
 
 describe('grokTranscriptDecoder', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('decodes padded base64, unpadded base64url, and multi-byte UTF-8 with or without Buffer', () => {
+    const payload = { id: 'utf8', kind: 'send-message', text: '你好，Grok Bot 🚀 — café naïve' }
+    const json = JSON.stringify(payload)
+    const variants = [
+      Buffer.from(json, 'utf8').toString('base64'),
+      Buffer.from(json, 'utf8').toString('base64url'),
+      Buffer.from(json, 'utf8').toString('base64url').replace(/-/g, '+').replace(/_/g, '/')
+    ]
+    for (const body of variants) {
+      expect(decodeTranscriptBody({ entry_id: 'utf8', body })).toMatchObject(payload)
+    }
+    vi.stubGlobal('Buffer', undefined)
+    for (const body of variants) {
+      expect(decodeTranscriptBody({ entry_id: 'utf8', body })).toMatchObject(payload)
+    }
+    expect(decodeTranscriptBody({ entry_id: 'bad', body: '!!!not-base64!!!' })).toEqual({ entry_id: 'bad', body: '!!!not-base64!!!' })
+  })
+
   it('retains envelope nonce, streaming state and entry revision when decoding base64', () => {
     const raw = {
       entry_id: 'echo', seq: '5', updatedSeq: '7', revision: 3, is_streaming: false,

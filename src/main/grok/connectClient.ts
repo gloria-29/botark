@@ -861,7 +861,7 @@ export class GrokConnectClient {
             chunks = [Buffer.concat(chunks, bufferedBytes)]
           }
           const frame = chunks[0]!
-          const payload = Buffer.from(frame.subarray(5, frameLength))
+          const payload = frame.subarray(5, frameLength)
           bufferedBytes -= frameLength
           chunks = bufferedBytes > 0 ? [frame.subarray(frameLength)] : []
           if (flags & 0x02) {
