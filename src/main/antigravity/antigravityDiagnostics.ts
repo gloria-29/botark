@@ -7,6 +7,9 @@
  * Authorization headers, tokens, account IDs, email addresses, or full URLs.
  */
 
+import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { app } from 'electron'
 import { loadProxyConfig } from '../muse/accountProxy'
 import {
   ANTIGRAVITY_API_ORIGIN,
@@ -120,6 +123,41 @@ export function buildAntigravityAuthLogEntry(event: AntigravityAuthDiagnostic): 
 
 const lastLoggedSignatures = new Map<string, { signature: string; at: number }>()
 const DEDUPE_WINDOW_MS = 10_000
+const DIAGNOSTIC_LOG_FILE = 'antigravity-auth.log'
+const MAX_DIAGNOSTIC_LOG_BYTES = 64 * 1024
+
+export function getAntigravityDiagnosticLogPath(): string | undefined {
+  try {
+    if (typeof app?.getPath !== 'function') return undefined
+    const dir = app.getPath('logs')
+    return dir ? join(dir, DIAGNOSTIC_LOG_FILE) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function appendDiagnosticLogFile(line: string): void {
+  try {
+    const filePath = getAntigravityDiagnosticLogPath()
+    if (!filePath) return
+    mkdirSync(dirname(filePath), { recursive: true })
+    try {
+      if (statSync(filePath).size > MAX_DIAGNOSTIC_LOG_BYTES) {
+        const existing = readFileSync(filePath, 'utf8')
+        const lines = existing.split('\n')
+        const tail = lines.slice(Math.max(0, lines.length - 100)).join('\n')
+        const tmpPath = `${filePath}.${process.pid}.tmp`
+        writeFileSync(tmpPath, tail, { encoding: 'utf8', mode: 0o600 })
+        renameSync(tmpPath, filePath)
+      }
+    } catch {
+      /* file does not exist yet */
+    }
+    appendFileSync(filePath, line + '\n', { encoding: 'utf8', mode: 0o600 })
+  } catch {
+    /* file logging is best-effort and must never affect auth */
+  }
+}
 
 export function logAntigravityAuthDiagnostic(event: AntigravityAuthDiagnostic): void {
   const entry = buildAntigravityAuthLogEntry(event)
@@ -133,6 +171,7 @@ export function logAntigravityAuthDiagnostic(event: AntigravityAuthDiagnostic): 
   } else {
     console.warn('[antigravity-auth]', signature)
   }
+  appendDiagnosticLogFile(`${new Date(now).toISOString()} [antigravity-auth] ${signature}`)
 }
 
 export async function getAntigravityProxyModeForDiagnostics(accountId: string): Promise<string | undefined> {

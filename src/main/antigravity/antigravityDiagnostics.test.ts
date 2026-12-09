@@ -1,20 +1,26 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildAntigravityAuthLogEntry,
+  getAntigravityDiagnosticLogPath,
   logAntigravityAuthDiagnostic,
   summarizeAntigravityCookies
 } from './antigravityDiagnostics'
 import { ANTIGRAVITY_API_ORIGIN } from './antigravityProtocol'
 
-const { fetchRpc, getCookies } = vi.hoisted(() => ({
+const { fetchRpc, getCookies, logsDir } = vi.hoisted(() => ({
   fetchRpc: vi.fn<(_url: string, _opts: RequestInit) => Promise<Response>>(),
   getCookies: vi.fn(async (_filter: { url: string }) => [
     { name: 'SAPISID', value: 'SECRET_SAPISID_VALUE' },
     { name: '__Secure-1PAPISID', value: 'SECRET_1PAPISID_VALUE' }
-  ])
+  ]),
+  logsDir: { path: '' }
 }))
 
 vi.mock('electron', () => ({
+  app: { getPath: (name: string) => (name === 'logs' ? logsDir.path : '') },
   session: {
     fromPartition: () => ({
       fetch: fetchRpc,
@@ -36,13 +42,35 @@ describe('antigravityDiagnostics', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-09T06:00:00Z'))
+    logsDir.path = mkdtempSync(join(tmpdir(), 'botark-ag-logs-'))
     fetchRpc.mockReset()
     getCookies.mockClear()
   })
 
   afterEach(() => {
+    if (logsDir.path) rmSync(logsDir.path, { recursive: true, force: true })
     vi.useRealTimers()
     vi.restoreAllMocks()
+  })
+
+  it('writes a bounded, redacted diagnostic log file under Electron logs path', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const logPath = getAntigravityDiagnosticLogPath()!
+    expect(logPath).toBe(join(logsDir.path, 'antigravity-auth.log'))
+    writeFileSync(logPath, 'old-entry\n'.repeat(8000), 'utf8')
+
+    logAntigravityAuthDiagnostic({
+      stage: 'import-verify',
+      outcome: 'unauthorized',
+      method: 'GetUserProfile',
+      httpStatus: 401,
+      cookiePresence: summarizeAntigravityCookies([{ name: 'SAPISID', value: 'SECRET_SAPISID_VALUE' }])
+    })
+
+    const content = readFileSync(logPath, 'utf8')
+    expect(content.length).toBeLessThan(70_000)
+    expect(content).toContain('[antigravity-auth] {"stage":"import-verify","outcome":"unauthorized"')
+    expect(content).not.toContain('SECRET_')
   })
 
   it('summarizes only allowlisted cookie names and presence flags, never values', () => {
