@@ -73,3 +73,19 @@ it('preserves delivery acknowledgement when a stream fails after acceptance', as
   })
   await expect(adapter.sendMessage(send)).rejects.toMatchObject({ code: 'no-reply' })
 })
+it('classifies cancellation after acceptance as no-reply while preserving AbortError', async () => {
+  const adapter = new GeminiAdapter()
+  const controller = new AbortController()
+  api.streamChat.mockImplementationOnce(async (req: GeminiChatRequest) => {
+    for (const fn of listeners) fn({ type: 'accepted', accountId: 'a', requestId: req.requestId, sessionId: 's' })
+    return new Promise((_resolve, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+    })
+  })
+  const run = adapter.sendMessage({ ...send, signal: controller.signal })
+  await vi.waitFor(() => expect(api.streamChat).toHaveBeenCalledOnce())
+  await Promise.resolve()
+  controller.abort()
+  await expect(run).rejects.toMatchObject({ name: 'AbortError', code: 'no-reply' })
+  expect(api.cancelChat).toHaveBeenCalledWith('a', { requestId: api.streamChat.mock.lastCall![0].requestId })
+})

@@ -9,6 +9,8 @@ import {
   dotNativeTurnFailure,
   ensureCelsiusWatcher,
   ensureRoomPoller,
+  isDotCelsiusLive,
+  sendAndWatchDotRoomReply,
   streamDotNativeTurn
 } from './dotClient'
 
@@ -61,6 +63,8 @@ const { sockets, hooks, FakeWebSocket } = vi.hoisted(() => {
         if (method === 'initialize') this.emit('message', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: {} })))
         else if (method === 'thread/start') {
           this.emit('message', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: { thread: { id: 'thread-1' } } })))
+        } else if (method === 'thread/read') {
+          this.emit('message', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: { thread: { id: 'thread-1', status: { type: 'idle' } } } })))
         } else if (method === 'turn/start') {
           this.emit('message', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result: { turn: { id: 'turn-1' } } })))
           hooks.onTurnStart?.(this)
@@ -226,5 +230,58 @@ describe('Dot native App-Server turn failures', () => {
       message: expected
     })
     expect(deltas).not.toHaveBeenCalledWith(expect.objectContaining({ done: true }))
+  })
+})
+
+describe('WS-aware room reply waiting', () => {
+  it('stretches fallback history polling while Celsius WS is live and settles promptly on pushed events', async () => {
+    vi.useFakeTimers()
+    const accountId = 'dot_adaptive_poll'
+    seedAccount(accountId)
+    const { patchStoredDotAccount } = await import('./dotAuth')
+    patchStoredDotAccount(accountId, { activeDotId: 'd1', roomId: 'r1', threadId: 'thread-1' })
+
+    const historyGets: number[] = []
+    vi.mocked(proxyFetch).mockImplementation(async (_proxy, url, init) => {
+      const target = String(url)
+      if (target.includes('/celsius/ws/user')) return Response.json({ websocket_url: 'wss://ws.chatgpt.com/fixture' })
+      if (target.endsWith('/live')) return new Response(null, { status: 204 })
+      if (target.includes('/messaging/rooms/r1/messages')) {
+        if (init?.method === 'POST') {
+          return Response.json({ id: 'm-user', room_id: 'r1', role: 'user', content: { text: 'hello' }, created_at: new Date().toISOString() })
+        }
+        historyGets.push(Date.now())
+        return Response.json({ items: [] })
+      }
+      return Response.json({})
+    })
+
+    void ensureCelsiusWatcher(accountId, 'r1')
+    await vi.advanceTimersByTimeAsync(20)
+    expect(isDotCelsiusLive(accountId)).toBe(true)
+    const celsius = sockets.find((s) => String(s.url).includes('ws.chatgpt.com'))!
+    const pushCelsius = (payload: Record<string, unknown>) => celsius.push({ type: 'message', payload })
+
+    const sent = vi.fn()
+    const turn = sendAndWatchDotRoomReply(accountId, { dotId: 'd1', roomId: 'r1', text: 'hello', onSent: sent, timeoutMs: 60_000 })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(sent).toHaveBeenCalledOnce()
+
+    // Keep WS heartbeats reporting busy for 15s: fallback history GETs stretch to 8s (not every 1.8s),
+    // and no App-Server WS is opened while realtime activity proves the turn is still running.
+    for (let elapsed = 0; elapsed < 15_000; elapsed += 2_000) {
+      pushCelsius({ type: 'calpico-is-responding-heartbeat', payload: { room_id: 'r1', typing: true } })
+      await vi.advanceTimersByTimeAsync(2_000)
+    }
+    expect(historyGets.length).toBeLessThanOrEqual(4)
+    expect(sockets.filter((s) => String(s.url).includes('codex-cloud-backend'))).toHaveLength(0)
+
+    pushCelsius({
+      type: 'calpico-message-add',
+      payload: { room_id: 'r1', message: { id: 'm-reply', room_id: 'r1', role: 'assistant', content: { text: 'Hi there!' }, created_at: new Date().toISOString() } }
+    })
+    pushCelsius({ type: 'calpico-is-responding-heartbeat', payload: { room_id: 'r1', typing: false } })
+    await vi.advanceTimersByTimeAsync(1_500)
+    await expect(turn).resolves.toMatchObject({ replies: [expect.objectContaining({ id: 'm-reply', text: 'Hi there!' })] })
   })
 })

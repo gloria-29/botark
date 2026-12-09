@@ -49,6 +49,7 @@ export class DotAdapter implements PlatformAdapter {
   private readonly pendingTurns = new Map<string, {
     id: string
     accept?: () => void
+    accepted: boolean
     hasReply: boolean
     emittedReplies: Set<string>
   }>()
@@ -73,6 +74,7 @@ export class DotAdapter implements PlatformAdapter {
       if (pending) {
         const accept = pending.accept
         pending.accept = undefined
+        pending.accepted = true
         accept?.()
       }
       return
@@ -334,7 +336,13 @@ export class DotAdapter implements PlatformAdapter {
     if (message.signal?.aborted) throw new AdapterError('network', 'Aborted')
     if (this.disconnected.has(message.accountId)) throw new AdapterError('not-connected', 'Dot is disconnected')
 
-    const turn = { id: createId('dot_turn'), accept: message.onAccepted, hasReply: false, emittedReplies: new Set<string>() }
+    const turn = {
+      id: createId('dot_turn'),
+      accept: message.onAccepted,
+      accepted: false,
+      hasReply: false,
+      emittedReplies: new Set<string>()
+    }
     this.pendingTurns.set(message.accountId, turn)
     this.setStatus(message.accountId, 'busy')
     try {
@@ -346,7 +354,7 @@ export class DotAdapter implements PlatformAdapter {
 
   private async sendTracked(
     message: OutgoingMessage,
-    turn: { id: string; hasReply: boolean; emittedReplies: Set<string> }
+    turn: { id: string; accepted: boolean; hasReply: boolean; emittedReplies: Set<string> }
   ): Promise<SendReceipt> {
     const ownsTurn = () => this.pendingTurns.get(message.accountId) === turn
     this.emit({
@@ -520,11 +528,16 @@ export class DotAdapter implements PlatformAdapter {
       })
       if (message.signal?.aborted) {
         this.setStatus(message.accountId, 'online')
-        throw error instanceof AdapterError ? error : new AdapterError('network', 'Aborted')
+        const cancelled = new AdapterError(turn.accepted ? 'no-reply' : 'network', turn.accepted ? 'Dot 回复已取消' : 'Aborted')
+        cancelled.name = 'AbortError'
+        throw cancelled
       }
       const detail = error instanceof Error ? error.message : String(error)
       const next = statusAfterSendFailure(error)
       this.setStatus(message.accountId, next, next === 'error' ? detail : undefined)
+      if (turn.accepted) {
+        throw new AdapterError('no-reply', `Dot 已收到消息，但读取回复失败：${detail}`)
+      }
       throw error instanceof AdapterError ? error : new AdapterError('network', detail)
     }
   }

@@ -107,7 +107,12 @@ export class GeminiAdapter implements PlatformAdapter {
       } })
       return { messageId: requestId, sessionId, acceptedAt }
     } catch (error) {
-      signal?.throwIfAborted()
+      if (signal?.aborted) {
+        if (!accepted) signal.throwIfAborted()
+        const cancelled = new AdapterError('no-reply', 'Gemini 回复已取消')
+        cancelled.name = 'AbortError'
+        throw cancelled
+      }
       settled = statusAfterSendFailure(error)
       if (accepted) throw new AdapterError('no-reply', error instanceof Error ? error.message : String(error))
       throw error

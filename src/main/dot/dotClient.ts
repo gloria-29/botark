@@ -954,6 +954,8 @@ interface CelsiusWatcherState {
   controller: AbortController
   failures: number
   ws?: WebSocket
+  openedAt?: number
+  lastMessageAt?: number
   reconnectTimer?: NodeJS.Timeout
   pingTimer?: NodeJS.Timeout
 }
@@ -1143,6 +1145,15 @@ export function rebindDotAccountNetwork(accountId: string): void {
   if (wasWatching) void ensureCelsiusWatcher(accountId, getStoredDotAccount(accountId)?.roomId)
 }
 
+/** True while the account's Celsius realtime socket is open and has shown life within `maxSilenceMs`. */
+export function isDotCelsiusLive(accountId: string, now = Date.now(), maxSilenceMs = 45_000): boolean {
+  const watcher = celsiusWatchers.get(accountId)
+  if (!watcher || watcher.controller.signal.aborted || !watcher.ws || watcher.ws.readyState !== WebSocket.OPEN || !watcher.openedAt) {
+    return false
+  }
+  return now - Math.max(watcher.openedAt, watcher.lastMessageAt ?? 0) < maxSilenceMs
+}
+
 export async function ensureCelsiusWatcher(accountId: string, roomId?: string): Promise<void> {
   const acc = getStoredDotAccount(accountId)
   if (!acc || !roomId || acc.roomId !== roomId || profileSelections.has(accountId)) return
@@ -1163,6 +1174,7 @@ export async function ensureCelsiusWatcher(accountId: string, roomId?: string): 
       if (!ownsWatcher()) return
       clearInterval(watcher.pingTimer)
       watcher.ws = undefined
+      watcher.openedAt = undefined
       if (isDotUnauthorized(error)) {
         celsiusWatchers.delete(accountId)
         watcher.controller.abort()
@@ -1197,6 +1209,8 @@ export async function ensureCelsiusWatcher(accountId: string, roomId?: string): 
       ws.once('open', () => {
         if (!ownsWatcher()) return
         openedAt = Date.now()
+        watcher.openedAt = openedAt
+        watcher.lastMessageAt = openedAt
         watcher.pingTimer = setInterval(() => {
           if (ownsWatcher() && ws.readyState === WebSocket.OPEN) ws.ping()
         }, 25_000)
@@ -1208,6 +1222,7 @@ export async function ensureCelsiusWatcher(accountId: string, roomId?: string): 
       })
       ws.on('message', (data) => {
         if (!ownsWatcher()) return
+        watcher.lastMessageAt = Date.now()
         try {
           const event = parseCelsiusMessage(data.toString())
           if (event) handleCalpicoEventPayload(accountId, event, target)
@@ -1347,7 +1362,23 @@ export async function sendAndWatchDotRoomReply(
         }
       }
 
-      const checkRootBusy = () => threadId ? isDotRootThreadBusy(accountId, threadId, signal) : Promise.resolve(null)
+      let lastRealtimeAt = 0
+      let rootBusyCache: { threadId: string; at: number; busy: boolean | null } | undefined
+      const checkRootBusy = async () => {
+        if (!threadId) return null
+        // A recent realtime activity event already proves the turn is still running; skip opening an App-Server WS.
+        if (lastBusy && Date.now() - lastRealtimeAt < 10_000) return true
+        if (rootBusyCache?.threadId === threadId && Date.now() - rootBusyCache.at < 4_000) return rootBusyCache.busy
+        const busy = await isDotRootThreadBusy(accountId, threadId, signal)
+        rootBusyCache = { threadId, at: Date.now(), busy }
+        return busy
+      }
+      const nextPollDelayMs = () => isDotCelsiusLive(accountId) ? 8_000 : 1_800
+      const schedulePoll = (ms: number) => {
+        if (!ownsTurn()) return
+        clearTimeout(pollTimer)
+        pollTimer = setTimeout(() => void pollOnce(), ms)
+      }
       const pollOnce = async () => {
         if (!ownsTurn()) return
         void triggerRoomLivePush(accountId, roomId)
@@ -1397,16 +1428,20 @@ export async function sendAndWatchDotRoomReply(
         } catch {
           /* Retry transient poll errors while the same turn is active. */
         }
-        if (ownsTurn()) pollTimer = setTimeout(() => void pollOnce(), 1800)
+        schedulePoll(nextPollDelayMs())
       }
 
       const unsub = onDotRealtimeEvent((event) => {
         if (!ownsTurn() || event.accountId !== accountId || event.turnId !== turn.id) return
+        lastRealtimeAt = Date.now()
         if (event.type === 'activity') {
           lastBusy = event.busy
           opts.onActivity?.(event.code, event.text, event.busy)
+          if (!event.busy && repliesById.size > 0) schedulePoll(1_200)
         } else {
           recordReply(event.message)
+          // Settle promptly on pushed replies instead of waiting for the stretched fallback poll.
+          schedulePoll(isDotAckMessage(event.message) ? 4_000 : 2_600)
         }
       })
       const deadline = setTimeout(finish, opts.timeoutMs ?? 300_000)

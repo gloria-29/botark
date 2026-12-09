@@ -1,6 +1,6 @@
 # OpenAI Dot Protocol & API Reference (`chatgpt.com/dots`)
 
-This document describes the authentication, REST endpoints, Server-Sent Events (SSE), and real-time WebSocket JSON-RPC 2.0 protocol used by **OpenAI Dot** (`chatgpt.com/dots`, internally codenamed **Calpico / Orbit / Aeon**) and implemented in BotArk's Dot adapter (`src/main/dot/`).
+This document describes the authentication, REST endpoints, Server-Sent Events (SSE), and real-time WebSocket JSON-RPC 2.0 protocols used by **OpenAI Dot** (`chatgpt.com/dots`, internally codenamed **Calpico / Orbit / Aeon**) and implemented in BotArk's Dot adapter (`src/main/dot/dotClient.ts`, `src/main/dot/dotAuth.ts`).
 
 ---
 
@@ -23,146 +23,104 @@ Dot shares the `chatgpt.com` identity layer and supports three authentication fl
   }
   ```
   Returns `{ "access_token", "refresh_token", "id_token", "expires_in" }`.
+- **Failure handling**: a `400 invalid_grant` / `401` / `403` from `/oauth/token` means the refresh token is expired or revoked. BotArk treats this as `401`, fails fast without retrying the refresh, and stops background Celsius/polling loops until the user signs in again.
 
 ### 1.2 Interactive Web Session Extraction
-- Users sign in via an isolated Electron `BrowserWindow` (`partition: persist:dot-<accountId>`) at `https://chatgpt.com/dots`.
+- Users sign in via an isolated Electron `BrowserWindow` (`partition: persist:bothub-account-<accountId>`) at `https://chatgpt.com/dots`.
 - Session endpoint: `GET https://chatgpt.com/api/auth/session`
   - Returns `{ "accessToken": "eyJ...", "user": { "id", "email", "name" }, "account": { "id", "planType" } }`.
 
 ### 1.3 Direct Token Import (`AT` / `RT`)
 - Users can paste a single account or batch list of `access_token` (`eyJ...`), `refresh_token` (`rt_...`), or JSON credential objects (`{ access_token, refresh_token, account_id }`).
-- If a `refresh_token` is provided, BotArk automatically refreshes the `access_token` before expiry.
+- BotArk refreshes proactively within 5 minutes of JWT `exp` and retries once on an API `401` using the stored `refresh_token`.
 
 ### 1.4 Required Request Headers
-All `/backend-api/*` requests require:
+All `/backend-api/*` requests send:
 - `Authorization: Bearer <access_token>`
-- `ChatGPT-Account-Id: <account_id>` (when operating under a specific workspace/account)
-- `oai-device-id: <uuid-v4>`
-- `oai-language: en-US`
-- `oai-client-version: prod-<build_hash>`
-- Browser-grade `User-Agent`, `sec-ch-ua`, `Origin: https://chatgpt.com`, and `Referer: https://chatgpt.com/dots` (coupled with Chrome TLS/HTTP2 fingerprint impersonation via `curl-impersonate` when available).
+- `chatgpt-account-id: <account_id>` (when operating under a specific workspace/account)
+- `OAI-Device-Id: <uuid-v4>`
+- `OAI-Language: en-US`
+- `OAI-Client-Version: prod-<build_hash>`
+- Browser-grade `User-Agent`, `Sec-Ch-Ua`, `Origin: https://chatgpt.com`, and `Referer: https://chatgpt.com/dots`.
 
 ---
 
-## 2. Orbit Profiles & Room Provisioning (`/backend-api/tbo`)
+## 2. Dot Profiles & Runtime (`/backend-api/tbo`)
 
-Each Dot instance is an **Orbit Profile** bound to a **Calpico Room** (`calpico_room_id`).
+Each Dot instance is an **Orbit/TBO profile** bound to a **Calpico messaging room** (`messagingRoomId`) and an active root thread (`activeRootThreadId`).
 
-### 2.1 List Orbit Profiles
-- `GET https://chatgpt.com/backend-api/tbo/profiles`
-- Response:
-  ```json
-  {
-    "profiles": [
-      {
-        "id": "orbit_...",
-        "display_name": "Dot",
-        "handle": "dot",
-        "calpico_room_id": "room_...",
-        "onboarding_completed": true,
-        "created_at": "2026-04-01T00:00:00Z"
-      }
-    ]
-  }
-  ```
-
-### 2.2 Create / Onboard a New Orbit Profile
-- `POST https://chatgpt.com/backend-api/tbo/profiles`
-  - Payload: `{ "display_name": "<name>" }`
-- `POST https://chatgpt.com/backend-api/tbo/profiles/{orbitProfileId}/complete_onboarding`
-  - Payload: `{ "display_name": "<name>", "handle": "<slug>" }`
+- **List profiles**: `GET /backend-api/tbo?limit=25`
+  - `404` / `403` means the current plan does not include Dot.
+- **Create profile**: `POST /backend-api/tbo`
+  - Payload: `{ "display_name": "Dot", "color"?, "create_thread": true, "create_additional": <hasExisting>, "should_initialize": true }`
+- **Get / delete profile**: `GET /backend-api/tbo/{dotId}`, `DELETE /backend-api/tbo/{dotId}`
+- **List threads**: `GET /backend-api/tbo/{dotId}/threads`
+- **Pause / resume runtime (interrupt)**: `POST /backend-api/tbo/{dotId}/runtime/pause`, `POST /backend-api/tbo/{dotId}/runtime/resume`
 
 ---
 
-## 3. Calpico Room State, Goal, and Threads (`/backend-api/calpico/rooms`)
+## 3. Calpico Messaging Rooms (`/backend-api/messaging/rooms`)
 
-### 3.1 Get Room Detail & Long-Term Goal
-- `GET https://chatgpt.com/backend-api/calpico/rooms/{roomId}`
-- Returns room metadata, current `goal` text, active `threads`, and `main_session_id`.
+### 3.1 History & Sending
+- **List room messages**: `GET /backend-api/messaging/rooms/{roomId}/messages?limit=32&after=<messageId>`
+  - The API enforces `limit <= 32` (HTTP `422` above 32).
+- **Post a message**: `POST /backend-api/messaging/rooms/{roomId}/messages`
+  - Payload: `{ "content": { "text": "...", "attachments": [...] }, "request_id": "<uuid>", "idempotency_token": "<uuid>" }`
+  - Attachments are uploaded first via `POST /backend-api/files` (`{ file_name, file_size, use_case, timezone_offset_min }`) → `PUT <upload_url>` → `POST /backend-api/files/{fileId}/uploaded`, then referenced as `{ attachment_id, type: "file", file_id, file: { id, name, mime_type, size } }`.
 
-### 3.2 Update Long-Term Goal
-- `PATCH https://chatgpt.com/backend-api/calpico/rooms/{roomId}/goal`
-- Payload:
-  ```json
-  {
-    "goal": "<long_term_goal_markdown>"
-  }
-  ```
+### 3.2 Real-Time Delivery (Celsius WS + Room Live SSE)
+Dot delivers room events over two realtime channels that BotArk maintains while a room is active:
 
-### 3.3 List Threads & Thread Messages
-- `GET https://chatgpt.com/backend-api/calpico/rooms/{roomId}/threads`
-- `GET https://chatgpt.com/backend-api/calpico/rooms/{roomId}/threads/{threadId}/messages?limit=50`
-- `GET https://chatgpt.com/backend-api/calpico/rooms/{roomId}/messages?limit=50`
-
-### 3.4 Send Message & Stream SSE Events
-- `POST https://chatgpt.com/backend-api/calpico/rooms/{roomId}/messages`
-- Payload:
-  ```json
-  {
-    "content": [
-      {
-        "type": "text",
-        "text": "Hello Dot"
-      }
-    ],
-    "thread_id": "<optional_thread_id>"
-  }
-  ```
-- Room SSE stream: `GET https://chatgpt.com/backend-api/calpico/rooms/{roomId}/stream`
-  - Emits incremental `message.delta`, `message.completed`, `thread.updated`, and `artifact.created` events.
+1. **Room Live SSE**: `POST /backend-api/messaging/rooms/{roomId}/live` (`Accept: text/event-stream`)
+   - Streams `calpico-room-live` / `calpico-message-add` events; BotArk refreshes this stream every 10 minutes.
+2. **Celsius WebSocket**:
+   - Discover URL via `GET /backend-api/celsius/ws/user` → `{ "websocket_url": "wss://..." }`.
+   - On connect, send:
+     ```json
+     [
+       { "command": { "type": "connect", "presence": { "type": "presence", "state": "foreground" } }, "id": 1 },
+       { "command": { "type": "subscribe", "topic_id": "calpico-chatgpt-messaging" }, "id": 2 },
+       { "command": { "type": "subscribe", "topic_id": "calpico-room-live:<roomId>" }, "id": 3 }
+     ]
+     ```
+   - Client ping every 25s; reconnects use exponential backoff and stop on `401`.
+   - **Adaptive fallback polling**: while Celsius WS is open and active, per-turn reply waiting (`sendAndWatchDotRoomReply`) stretches fallback history polling from 1.8s to 8s and reacts immediately to pushed messages/activity; if WS drops or goes silent (>45s), 1.8s polling resumes automatically.
 
 ---
 
-## 4. Real-Time OTP WebSocket JSON-RPC 2.0 (`/backend-api/otp/ws`)
+## 4. Codex Cloud App-Server WebSocket (`wss://codex-cloud-backend.chatgpt.com/`)
 
-In addition to REST/SSE, Dot uses a bidirectional WebSocket channel for low-latency agent sessions (`main_session_id` / `computer_agent_session_id`):
+Native Dot turns (`gpt-6-astra` / Sol / Luna / Terra models) and thread/quota queries use the Codex App-Server JSON-RPC 2.0 WebSocket:
 
-- **WebSocket Endpoint**: `wss://chatgpt.com/backend-api/otp/ws`
-- **Framing**: JSON-RPC 2.0 over WebSocket text frames:
-  - Client request:
-    ```json
-    {
-      "jsonrpc": "2.0",
-      "id": 1,
-      "method": "session.subscribe",
-      "params": {
-        "room_id": "<calpico_room_id>",
-        "session_id": "<main_session_id>"
-      }
-    }
-    ```
-  - Server notifications (`method: "session.event"` / `"turn.delta"` / `"turn.completed"`):
-    - Stream assistant text deltas, tool invocations, Dynamic Page updates, and file creation events in real time.
-    - BotArk keeps the room SSE/WebSocket listener open across turns so asynchronous follow-up messages and background task completions arrive automatically.
+- **Endpoint**: `wss://codex-cloud-backend.chatgpt.com/`
+- **WebSocket subprotocols**: `["codex-app-server", "codex-client.browser", "openai-bearer.<access_token>"]`
+- **Handshake**: `initialize` (`{ clientInfo: { name: "chatgpt-web", ... }, capabilities: { experimentalApi: true } }`) → `initialized` notification.
+- **RPC methods used**:
+  - `thread/start`, `thread/resume`, `thread/read` (busy status / goal)
+  - `thread/goal/get`, `thread/goal/set`, `thread/goal/clear`
+  - `turn/start` (`{ threadId, input: [{ type: "text", text }], model, effort, serviceTier: "fast" }`), `turn/interrupt`
+  - `account/rateLimits/read`, `model/list`
+- **Turn notifications**:
+  - `turn/started` → `item/started` / `item/agentMessage/delta` / `item/completed` → `turn/completed`
+  - `turn/completed` carries `params.turn.status` (`completed` | `failed` | `interrupted`) and optional `params.turn.error`; `error` notifications with `willRetry: false` are terminal failures. BotArk surfaces these errors instead of resolving an empty reply.
 
 ---
 
-## 5. Dynamic Pages (`/backend-api/pages`) & File Library (`/backend-api/files/library/nodes`)
+## 5. Dynamic Pages (`/backend-api/pages`), Files & Memories
 
-### 5.1 Dynamic Pages (Interactive Canvas / Articles)
-- **List Pages**: `GET https://chatgpt.com/backend-api/pages?room_id={roomId}`
-- **Get Page Content**: `GET https://chatgpt.com/backend-api/pages/{pageKey}`
-  - Returns structured page blocks/markdown/HTML that BotArk renders in its side-by-side **Document Canvas**.
-
-### 5.2 File Library & Downloads
-- **List Library Nodes**: `GET https://chatgpt.com/backend-api/files/library/nodes?limit=50`
-  - Returns generated files (`id: "libfile_..."`, `name`, `mime_type`, `size_bytes`, `created_at`).
-- **Download File**:
-  - `GET https://chatgpt.com/backend-api/files/download/{fileId}` (resolves signed download URL, then fetches binary content with bearer auth fallback).
+- **Pages**: `POST /backend-api/pages` (`{ title, layout: "document" | "spatial" }`), `DELETE /backend-api/pages/{pageId}`
+- **File Library**: `GET /backend-api/files/library/nodes?limit=25&include_pages=true`
+- **File Download**: `GET /backend-api/files/download/{fileId}` → `{ download_url, file_name }` (follows signed redirects, refreshes on 401/403/404)
+- **Global Memories**: `GET /backend-api/memories`
 
 ---
 
-## 6. Subscription Quota (`/backend-api/wham/usage`) & Cross-Account Memory Migration
+## 6. Subscription Quota & Cross-Account Memory Migration
 
 ### 6.1 Usage & Rate-Limit Windows
-- `GET https://chatgpt.com/backend-api/wham/usage`
-- Returns `plan_type` (`plus`, `pro`, `team`, `free`) and `rate_limit`:
-  - `primary_window`: `{ used_percent, limit_window_seconds, reset_at }` (5h window)
-  - `secondary_window`: `{ used_percent, limit_window_seconds, reset_at }` (7d window)
+- Read via App-Server JSON-RPC `account/rateLimits/read` over `wss://codex-cloud-backend.chatgpt.com/`.
 
 ### 6.2 Cross-Account Memory Snapshot & Restore
-BotArk supports migrating a Dot agent's state when switching or rotating OpenAI accounts:
-1. **Export Snapshot** (`exportDotMemorySnapshot`):
-   - Captures the room's `goal`, recent conversation threads/messages, Dynamic Pages, and local notes into a portable JSON snapshot.
-2. **Import Snapshot** (`importDotMemorySnapshot`):
-   - Applies the saved `goal` to the target account's Calpico room (`PATCH /backend-api/calpico/rooms/{roomId}/goal`) and seeds context into the new room so the new Dot instance resumes seamlessly.
+BotArk supports migrating a Dot agent's state when switching or rotating OpenAI accounts (`exportDotMemorySnapshot` / `importDotMemorySnapshot`):
+1. **Export**: collects `GET /backend-api/memories`, `thread/goal/get`, recent Calpico room messages, and (in `deep` mode) asks Dot in its room to compile a structured `# Dot 记忆快照` Markdown summary.
+2. **Import**: restores the goal via `thread/goal/set` on the target account and posts a structured memory-injection turn into the target Dot's Calpico room.
