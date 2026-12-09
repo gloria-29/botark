@@ -143,3 +143,46 @@ it('stopping a room turn leaves a simultaneous private session running', async (
   expect(store.getHistory('a', roomSession)).toEqual([])
   expect(store.getHistory('a', privateSession)).toHaveLength(2)
 })
+
+describe('stream timeouts', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('aborts a stalled connect after 45s instead of waiting the 10-minute turn budget', async () => {
+    vi.useFakeTimers()
+    let upstreamSignal: AbortSignal | undefined
+    fetch.mockImplementationOnce(async (_proxy, _url, init) => new Promise<Response>((_resolve, reject) => {
+      upstreamSignal = init?.signal ?? undefined
+      upstreamSignal?.addEventListener('abort', () => reject(upstreamSignal?.reason), { once: true })
+    }))
+    const result = streamChat(req, emit)
+    const rejected = expect(result).rejects.toThrow('Gemini 连接超时')
+    await vi.advanceTimersByTimeAsync(44_000)
+    expect(upstreamSignal?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_100)
+    await rejected
+    expect(upstreamSignal?.aborted).toBe(true)
+    expect(store.listSessions('a')).toEqual([])
+  })
+
+  it('resets the 90s idle timer on each SSE chunk and fails cleanly when the stream stalls', async () => {
+    vi.useFakeTimers()
+    const cancel = vi.fn()
+    let stream!: ReadableStreamDefaultController<Uint8Array>
+    fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+      start(ctrl) {
+        stream = ctrl
+        ctrl.enqueue(new TextEncoder().encode(frame({ candidates: [{ content: { parts: [{ text: 'thinking' }] } }] })))
+      },
+      cancel
+    })))
+    const result = streamChat(req, emit)
+    const rejected = expect(result).rejects.toThrow('Gemini 流式响应超时')
+    await vi.advanceTimersByTimeAsync(60_000)
+    stream.enqueue(new TextEncoder().encode(frame({ candidates: [{ content: { parts: [{ text: ' more' }] } }] })))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(cancel).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(30_100)
+    await rejected
+    expect(cancel).toHaveBeenCalledOnce()
+  })
+})

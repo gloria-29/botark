@@ -15,6 +15,10 @@ type Account = ReturnType<typeof resolveDraft>
 const runs = new Map<string, GeminiChatRequest & { controller: AbortController }>()
 type Target = Parameters<GeminiBridge['cancelChat']>[1]
 
+const GEMINI_CONNECT_TIMEOUT_MS = 45_000
+const GEMINI_STREAM_IDLE_TIMEOUT_MS = 90_000
+const GEMINI_TOTAL_TIMEOUT_MS = 10 * 60_000
+
 export function stopRun(accountId: string, target: Target) {
   for (const run of runs.values()) {
     if (run.accountId !== accountId) continue
@@ -163,7 +167,17 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
   runs.set(req.requestId, run)
   let allocated = false
   let committed = false
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10 * 60_000)])
+  const connectTimeout = new AbortController()
+  const totalTimeout = new AbortController()
+  const idle = new AbortController()
+  const signal = AbortSignal.any([controller.signal, connectTimeout.signal, totalTimeout.signal, idle.signal])
+  const connectTimer = setTimeout(() => connectTimeout.abort(), GEMINI_CONNECT_TIMEOUT_MS)
+  const totalTimer = setTimeout(() => totalTimeout.abort(), GEMINI_TOTAL_TIMEOUT_MS)
+  let idleTimer: ReturnType<typeof setTimeout> | undefined
+  const resetIdle = () => {
+    clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => idle.abort(), GEMINI_STREAM_IDLE_TIMEOUT_MS)
+  }
   try {
     const account = resolveDraft(await credentials(req.accountId))
     const proxy = await loadAccountProxyUrl(req.accountId)
@@ -182,7 +196,13 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
     })
     const response = await request(proxy, account, `models/${account.model}:streamGenerateContent?alt=sse`, {
       method: 'POST', signal, headers: { Accept: 'text/event-stream' }, body
+    }).catch((error) => {
+      if (!controller.signal.aborted && connectTimeout.signal.aborted) {
+        throw new Error('Gemini 连接超时（45 秒未响应），请检查网络或账号代理')
+      }
+      throw error
     })
+    clearTimeout(connectTimer)
     signal.throwIfAborted()
     if (!response.body) throw new Error('Gemini returned an empty stream')
     const sessionId = req.sessionId ?? createSession(req.accountId, req.text.trim().slice(0, 60) || req.attachments?.[0]?.name).id
@@ -220,16 +240,24 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
     signal.addEventListener('abort', cancel, { once: true })
     const parser = new SseParser()
     const decoder = new TextDecoder()
+    resetIdle()
     try {
       while (true) {
         signal.throwIfAborted()
         const chunk = await reader.read()
         if (chunk.done) break
+        resetIdle()
         for (const frame of parser.frames(decoder.decode(chunk.value, { stream: true }))) handle(frame.data)
       }
       for (const frame of [...parser.feed(decoder.decode()), ...parser.flush()]) handle(frame.data)
       signal.throwIfAborted()
+    } catch (error) {
+      if (!controller.signal.aborted && (idle.signal.aborted || totalTimeout.signal.aborted)) {
+        throw new Error('Gemini 流式响应超时（长时间未收到数据），请重试')
+      }
+      throw error
     } finally {
+      clearTimeout(idleTimer)
       signal.removeEventListener('abort', cancel)
       await reader.cancel().catch(() => undefined)
       reader.releaseLock()
@@ -254,6 +282,9 @@ export async function streamChat(req: GeminiChatRequest, emit: (event: GeminiEve
     committed = true
     return { sessionId, message }
   } finally {
+    clearTimeout(connectTimer)
+    clearTimeout(totalTimer)
+    clearTimeout(idleTimer)
     controller.abort()
     runs.delete(req.requestId)
     if (allocated && !committed && run.sessionId) deleteSession(req.accountId, run.sessionId)

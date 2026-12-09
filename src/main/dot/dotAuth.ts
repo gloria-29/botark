@@ -19,12 +19,14 @@ const CHROME_UA =
 export class DotApiError extends Error {
   readonly status: number
   readonly body: unknown
+  readonly retryAfterMs?: number
 
-  constructor(status: number, message: string, body?: unknown) {
+  constructor(status: number, message: string, body?: unknown, retryAfterMs?: number) {
     super(message)
     this.name = 'DotApiError'
     this.status = status
     this.body = body
+    this.retryAfterMs = retryAfterMs
   }
 }
 
@@ -498,8 +500,10 @@ async function exchangeDotRefreshToken(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
+    // OAuth token endpoints return 400 invalid_grant for expired/revoked refresh tokens.
+    const authRejected = res.status === 400 || res.status === 401 || res.status === 403
     throw new DotApiError(
-      res.status,
+      authRejected ? 401 : res.status,
       `OAuth refresh_token exchange failed (${res.status}): ${text.slice(0, 180)}`
     )
   }
