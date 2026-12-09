@@ -1061,7 +1061,7 @@ export function LoginWaiting({
       {platformId === 'antigravity' && showRaw && (
         <div className="flex w-full flex-col gap-2 text-left">
           <p id={importInstructionsId} className="text-[12px] leading-relaxed text-ink-secondary">
-            {t('Sign in to antigravity.google.com in Chrome or Edge. Open DevTools (F12 on Windows or ⌘⌥I on macOS) and go to Network. Select any request to antigravity.google.com or aicode.clients6.google.com, then choose Copy as cURL or copy its Cookie request header. You can also export JSON from Cookie-Editor. Paste it below and select Connect & Continue.')}
+            {t('Sign in to antigravity.google.com in Chrome or Edge. Open DevTools (F12 on Windows or ⌘⌥I on macOS) and go to Network. Select any request to antigravity.google.com or aicode.clients6.google.com, then choose Copy as cURL or copy its Cookie request header (copying document.cookie in Console is not enough because HttpOnly cookies such as SID are required). You can also export JSON from Cookie-Editor. Paste it below and select Connect & Continue.')}
           </p>
           <textarea
             value={rawInput}

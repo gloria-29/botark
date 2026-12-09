@@ -11,14 +11,23 @@
 import { session as electronSession } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { isGoogleFirefoxCompatMode } from '../googleOAuthUaGuard'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { partitionForAccount } from '../webContentsViewManager'
+import {
+  getAntigravityProxyModeForDiagnostics,
+  logAntigravityAuthDiagnostic,
+  summarizeAntigravityCookies,
+  type AntigravityAuthStage,
+  type AntigravityCookiePresence
+} from './antigravityDiagnostics'
 import {
   ANTIGRAVITY_API_KEY,
   ANTIGRAVITY_API_ORIGIN,
   ANTIGRAVITY_COOKIE_ORIGINS,
   ANTIGRAVITY_ORIGIN,
   ANTIGRAVITY_RPC_PREFIX,
+  buildAntigravityAuthUserCandidates,
   buildCancelCascadeReq,
   buildDeleteConversationReq,
   buildGetConversationReq,
@@ -32,7 +41,9 @@ import {
   extractTranscriptFromSteps,
   extractTurnProgress,
   findAntigravityTurn,
+  isAntigravitySigningCookie,
   JspbStreamBodyParser,
+  mergeAntigravityCookies,
   mergeTrajectorySteps,
   parseAgents,
   parseAntigravityAuthUser,
@@ -40,6 +51,7 @@ import {
   parseConversationsList,
   parseEnvironments,
   parseGetConversationResponse,
+  parseJspbRpcError,
   parseStartCascadeResponse,
   parseStreamUpdateResponse,
   parseUserProfile,
@@ -142,24 +154,51 @@ export function cancelAllAntigravityRuns(target: string): void {
   }
 }
 
+// Google validates the timestamp inside SAPISIDHASH against its server clock.
+// Track the offset from Google's HTTP `Date` header so minor local clock drift
+// does not cause persistent HTTP 401s.
+let serverClockOffsetMs = 0
+
+function observeServerClock(headers: Headers): void {
+  const rawDate = headers.get('date')
+  if (!rawDate) return
+  const serverMs = Date.parse(rawDate)
+  if (!Number.isFinite(serverMs)) return
+  const offset = serverMs - Date.now()
+  if (Math.abs(offset) <= 24 * 3600 * 1000) serverClockOffsetMs = offset
+}
+
+export function getAntigravityServerClockOffsetMs(): number {
+  return serverClockOffsetMs
+}
+
+function statusForGrpcCode(grpcCode: number, fallbackStatus: number): number {
+  return grpcCode === 16 ? 401 : grpcCode === 7 ? 403 : fallbackStatus
+}
+
 async function getPartitionCookies(accountId: string): Promise<Array<{ name: string; value: string }>> {
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
   const cookieGroups = await Promise.all(ANTIGRAVITY_COOKIE_ORIGINS.map((origin) =>
     ses.cookies.get({ url: origin }).catch(() => [])
   ))
-  // Earlier entries take precedence within an origin. The Antigravity page
-  // comes last so its values win across origins, matching its browser client.
-  const merged = new Map<string, string>()
-  for (const cookies of cookieGroups) {
-    const namesAtOrigin = new Set<string>()
-    for (const cookie of cookies) {
-      if (cookie.value && !namesAtOrigin.has(cookie.name)) {
-        namesAtOrigin.add(cookie.name)
-        merged.set(cookie.name, cookie.value)
-      }
-    }
+  return mergeAntigravityCookies(cookieGroups)
+}
+
+async function getPartitionCookieDiagnostics(accountId: string): Promise<{
+  cookiePresence: AntigravityCookiePresence
+  cookieSource: 'api-origin' | 'web-origin' | 'none'
+}> {
+  const ses = electronSession.fromPartition(partitionForAccount(accountId))
+  const [apiCookies, mergedCookies] = await Promise.all([
+    ses.cookies.get({ url: ANTIGRAVITY_API_ORIGIN }).catch(() => []),
+    getPartitionCookies(accountId)
+  ])
+  const apiHasSigning = apiCookies.some((c) => c.value && isAntigravitySigningCookie(c.name))
+  const cookiePresence = summarizeAntigravityCookies(mergedCookies)
+  return {
+    cookiePresence,
+    cookieSource: apiHasSigning ? 'api-origin' : cookiePresence.hasSigningCookie ? 'web-origin' : 'none'
   }
-  return [...merged.entries()].map(([name, value]) => ({ name, value }))
 }
 
 export async function listAntigravityCookieNames(accountId: string): Promise<string[]> {
@@ -176,9 +215,10 @@ async function buildRequestHeaders(accountId: string, authUser?: string): Promis
   const cleanUa = cleanAntigravityChromeUserAgent(ses.getUserAgent())
 
   const cookies = await getPartitionCookies(accountId)
-  const authHeader = buildSapisidAuthHeader(cookies, ANTIGRAVITY_ORIGIN)
+  const nowSec = Math.floor((Date.now() + serverClockOffsetMs) / 1000)
+  const authHeader = buildSapisidAuthHeader(cookies, ANTIGRAVITY_ORIGIN, nowSec)
   if (!authHeader) return null
-  const selectedAuthUser = authUser ?? await getAntigravityAuthUser(accountId) ?? '0'
+  const selectedAuthUser = parseAntigravityAuthUser(authUser) ?? await getAntigravityAuthUser(accountId) ?? '0'
 
   return {
     ses,
@@ -196,11 +236,46 @@ async function buildRequestHeaders(accountId: string, authUser?: string): Promis
   }
 }
 
+async function logRpcDiagnostic(
+  accountId: string,
+  stage: AntigravityAuthStage,
+  method: string,
+  outcome: 'unauthorized' | 'forbidden' | 'network' | 'error',
+  error: AntigravityRpcError,
+  authUser?: string
+): Promise<void> {
+  try {
+    const ses = electronSession.fromPartition(partitionForAccount(accountId))
+    const [{ cookiePresence, cookieSource }, proxyMode] = await Promise.all([
+      getPartitionCookieDiagnostics(accountId),
+      getAntigravityProxyModeForDiagnostics(accountId)
+    ])
+    logAntigravityAuthDiagnostic({
+      stage,
+      method,
+      outcome,
+      httpStatus: error.status,
+      grpcCode: error.grpcCode,
+      errorReason: error.errorReason,
+      authUser,
+      cookiePresence,
+      cookieSource,
+      hasAuthHeader: cookiePresence.hasSigningCookie,
+      clockSkewMs: serverClockOffsetMs,
+      proxyMode,
+      firefoxCompat: isGoogleFirefoxCompatMode(ses)
+    })
+  } catch {
+    /* diagnostics must never break the RPC flow */
+  }
+}
+
 export class AntigravityRpcError extends Error {
   constructor(
     readonly status: number,
     message: string,
-    readonly grpcCode?: number
+    readonly grpcCode?: number,
+    readonly errorReason?: string
   ) {
     super(message)
     this.name = 'AntigravityRpcError'
@@ -209,12 +284,14 @@ export class AntigravityRpcError extends Error {
 
 function parseRpcErrorPayload(status: number, bodyText: string): AntigravityRpcError {
   try {
-    const parsed = JSON.parse(bodyText) as unknown
-    if (Array.isArray(parsed) && typeof parsed[0] === 'number') {
-      const code = parsed[0]
-      const msg = typeof parsed[1] === 'string' && parsed[1] ? parsed[1] : `gRPC error ${code}`
-      const effectiveStatus = code === 16 ? 401 : code === 7 ? 403 : status
-      return new AntigravityRpcError(effectiveStatus, msg.slice(0, 260), code)
+    const jspbError = parseJspbRpcError(JSON.parse(bodyText))
+    if (jspbError) {
+      return new AntigravityRpcError(
+        statusForGrpcCode(jspbError.grpcCode, status),
+        jspbError.message,
+        jspbError.grpcCode,
+        jspbError.errorReason
+      )
     }
   } catch {
     /* fall through */
@@ -229,7 +306,8 @@ export async function callAntigravityRpc(
   method: string,
   bodyArray: unknown[] = [],
   signal?: AbortSignal,
-  authUser?: string
+  authUser?: string,
+  stage: AntigravityAuthStage = 'rpc'
 ): Promise<unknown> {
   signal?.throwIfAborted()
   const setupDeadline = AbortSignal.timeout(ANTIGRAVITY_RPC_TIMEOUT_MS)
@@ -237,7 +315,9 @@ export async function callAntigravityRpc(
     signal ? AbortSignal.any([signal, setupDeadline]) : setupDeadline)
   signal?.throwIfAborted()
   if (!prepared) {
-    throw new AntigravityRpcError(401, 'Not signed in to Google Antigravity (missing SAPISID cookies)', 16)
+    const error = new AntigravityRpcError(401, 'Not signed in to Google Antigravity (missing SAPISID cookies)', 16, 'CREDENTIALS_MISSING')
+    if (stage !== 'rpc') await logRpcDiagnostic(accountId, stage, method, 'unauthorized', error, authUser)
+    throw error
   }
   const url = `${ANTIGRAVITY_API_ORIGIN}${ANTIGRAVITY_RPC_PREFIX}/${method}`
   const maxAttempts = method === 'StartCascade' || method === 'SendUserCascadeMessage' ? 1 : 2
@@ -258,6 +338,7 @@ export async function callAntigravityRpc(
         body: JSON.stringify(bodyArray),
         signal: effectiveSignal
       })
+      observeServerClock(res.headers)
       const status = Number(res.headers.get('grpc-status') || 0)
       if (status) {
         void res.body?.cancel().catch(() => undefined)
@@ -274,13 +355,30 @@ export async function callAntigravityRpc(
         throw err
       }
       if (!text.trim()) return []
+      let parsed: unknown
       try {
-        return JSON.parse(text)
+        parsed = JSON.parse(text)
       } catch {
         throw new AntigravityRpcError(502, `Invalid JSON response from Antigravity ${method}`)
       }
+      const jspbError = parseJspbRpcError(parsed)
+      if (jspbError) {
+        throw new AntigravityRpcError(
+          statusForGrpcCode(jspbError.grpcCode, 502),
+          jspbError.message,
+          jspbError.grpcCode,
+          jspbError.errorReason
+        )
+      }
+      return parsed
     } catch (error) {
-      if (error instanceof AntigravityRpcError) throw error
+      if (error instanceof AntigravityRpcError) {
+        if (stage !== 'rpc' && !signal?.aborted) {
+          const outcome = error.status === 401 ? 'unauthorized' : error.status === 403 ? 'forbidden' : 'error'
+          await logRpcDiagnostic(accountId, stage, method, outcome, error, prepared.headers['X-Goog-AuthUser'])
+        }
+        throw error
+      }
       lastError = error
       if (signal?.aborted || attempt + 1 >= maxAttempts) {
         const msg =
@@ -289,7 +387,11 @@ export async function callAntigravityRpc(
             : error instanceof Error
               ? error.message
               : String(error)
-        throw new AntigravityRpcError(504, msg)
+        const wrapped = new AntigravityRpcError(504, msg)
+        if (stage !== 'rpc' && !signal?.aborted) {
+          await logRpcDiagnostic(accountId, stage, method, 'network', wrapped, prepared.headers['X-Goog-AuthUser'])
+        }
+        throw wrapped
       }
     }
   }
@@ -302,7 +404,8 @@ export type AntigravitySessionProbe =
 
 export async function probeAntigravitySession(
   accountId: string,
-  preferredAuthUser?: string
+  preferredAuthUser?: string,
+  stage: AntigravityAuthStage = 'auth-status'
 ): Promise<AntigravitySessionProbe> {
   let savedAuthUser: string | undefined
   try {
@@ -310,37 +413,88 @@ export async function probeAntigravitySession(
   } catch {
     return { signedIn: false, reason: 'network', message: '无法读取 Antigravity 的 Google 账号索引。请重试。' }
   }
-  const selectedAuthUser = parseAntigravityAuthUser(preferredAuthUser) ?? savedAuthUser
-  const authUserIndices = selectedAuthUser === undefined ? ['0', '1', '2'] : [selectedAuthUser]
-  let message = 'Antigravity 未返回可验证的用户资料。'
+  const authUserIndices = buildAntigravityAuthUserCandidates(preferredAuthUser, savedAuthUser)
+  const attemptedAuthUsers: string[] = []
+  let lastAuthError: AntigravityRpcError | undefined
 
   for (const authUser of authUserIndices) {
+    attemptedAuthUsers.push(authUser)
     try {
-      const raw = await callAntigravityRpc(accountId, 'GetUserProfile', [], undefined, authUser)
+      const raw = await callAntigravityRpc(accountId, 'GetUserProfile', [], undefined, authUser, stage)
       const profile = parseUserProfile(raw)
-      if (profile) {
-        if (authUser !== savedAuthUser) {
-          try {
-            await setAntigravityAuthUser(accountId, authUser)
-          } catch {
-            return { signedIn: false, reason: 'network', message: '无法保存 Antigravity 的 Google 账号索引。请重试。' }
-          }
+      if (!profile) {
+        // HTTP 200 means this Google account IS authenticated, but has no
+        // Antigravity profile yet. Do not fall through to a different account.
+        return {
+          signedIn: false,
+          reason: 'unauthorized',
+          message: 'Antigravity 未返回可验证的用户资料。请先在浏览器中打开 antigravity.google.com 完成账号开通/条款确认后重试。'
         }
-        return { signedIn: true, profile }
       }
+      if (authUser !== savedAuthUser) {
+        try {
+          await setAntigravityAuthUser(accountId, authUser)
+        } catch {
+          return { signedIn: false, reason: 'network', message: '无法保存 Antigravity 的 Google 账号索引。请重试。' }
+        }
+      }
+      try {
+        const [{ cookiePresence, cookieSource }, proxyMode] = await Promise.all([
+          getPartitionCookieDiagnostics(accountId),
+          getAntigravityProxyModeForDiagnostics(accountId)
+        ])
+        logAntigravityAuthDiagnostic({
+          stage,
+          method: 'GetUserProfile',
+          outcome: 'ok',
+          httpStatus: 200,
+          authUser,
+          attemptedAuthUsers,
+          cookiePresence,
+          cookieSource,
+          hasAuthHeader: true,
+          clockSkewMs: serverClockOffsetMs,
+          proxyMode
+        })
+      } catch {
+        /* ignore diagnostic failures */
+      }
+      return { signedIn: true, profile }
     } catch (error) {
       if (error instanceof AntigravityRpcError) {
         if (error.grpcCode === 16 && error.message.includes('missing SAPISID cookies')) {
           return { signedIn: false, reason: 'no-cookies', message: '未找到 Google 登录 Cookie（SAPISID）。' }
         }
         if (error.status === 401 || error.status === 403) {
-          message = `Antigravity 拒绝验证 Google 会话（HTTP ${error.status}）。`
+          lastAuthError = error
           continue
         }
         return { signedIn: false, reason: 'network', message: `Antigravity 会话验证失败（HTTP ${error.status}）。请检查网络或账号代理后重试。` }
       }
       return { signedIn: false, reason: 'network', message: '无法连接 Antigravity 验证 Google 会话。请检查网络或账号代理后重试。' }
     }
+  }
+
+  const status = lastAuthError?.status ?? 401
+  let message = `Antigravity 拒绝验证 Google 会话（HTTP ${status}）。`
+  try {
+    const { cookiePresence } = await getPartitionCookieDiagnostics(accountId)
+    if (status === 401 && cookiePresence.hasSigningCookie && !cookiePresence.hasSessionCookie) {
+      message += ' 当前缺少 SID / __Secure-1PSID 会话 Cookie：如果使用粘贴导入，请在浏览器开发者工具 Network 面板复制请求的 Cookie 标头或「Copy as cURL」（不要只复制 document.cookie）。'
+    }
+    logAntigravityAuthDiagnostic({
+      stage,
+      method: 'GetUserProfile',
+      outcome: status === 403 ? 'forbidden' : 'unauthorized',
+      httpStatus: status,
+      grpcCode: lastAuthError?.grpcCode,
+      errorReason: lastAuthError?.errorReason,
+      attemptedAuthUsers,
+      cookiePresence,
+      clockSkewMs: serverClockOffsetMs
+    })
+  } catch {
+    /* ignore diagnostic failures */
   }
   return { signedIn: false, reason: 'unauthorized', message }
 }
@@ -620,6 +774,7 @@ async function streamCascadeUntilDone(opts: {
         body: JSON.stringify(buildStreamAgentStateUpdatesReq(cascadeId, resumeToken, 2)),
         signal: streamSignal
       }))
+      observeServerClock(response.headers)
       body = response.body
       if (!response.ok) throw parseRpcErrorPayload(response.status, await withIdleDeadline(response.text()))
       const headerStatus = Number(response.headers.get('grpc-status') || 0)
@@ -665,6 +820,10 @@ async function streamCascadeUntilDone(opts: {
   } catch (error) {
     if (error instanceof AntigravityStreamStatusError ||
         (error instanceof AntigravityRpcError && (error.grpcCode || error.status === 401 || error.status === 403))) {
+      if (error instanceof AntigravityRpcError && !signal.aborted) {
+        const outcome = error.status === 401 ? 'unauthorized' : error.status === 403 ? 'forbidden' : 'error'
+        await logRpcDiagnostic(accountId, 'stream', 'StreamAgentStateUpdates', outcome, error).catch(() => undefined)
+      }
       throw error
     }
     // Verify completion with GetConversation if the streaming transport ended early.

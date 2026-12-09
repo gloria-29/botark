@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ANTIGRAVITY_API_ORIGIN,
   ANTIGRAVITY_COOKIE_ORIGINS,
   ANTIGRAVITY_ORIGIN,
   antigravityAuthUserFromUrl,
+  buildAntigravityAuthUserCandidates,
   buildSapisidAuthHeader,
   buildSendUserCascadeMessageReq,
   buildStartCascadeReq,
@@ -15,10 +17,12 @@ import {
   findAntigravityTurn,
   isAllowedAntigravityUrl,
   JspbStreamBodyParser,
+  mergeAntigravityCookies,
   mergeTrajectorySteps,
   parseAgentStateUpdate,
   parseAvailableModels,
   parseConversationsList,
+  parseJspbRpcError,
   parseUserProfile,
   type AntigravityParsedStep
 } from './antigravityProtocol'
@@ -110,6 +114,42 @@ describe('antigravityProtocol auth & URL helpers', () => {
     expect(antigravityAuthUserFromUrl(`${ANTIGRAVITY_ORIGIN}/u/1/`)).toBe('1')
     expect(antigravityAuthUserFromUrl(`${ANTIGRAVITY_ORIGIN}/?authuser=test@example.com`)).toBeUndefined()
     expect(antigravityAuthUserFromUrl('https://example.com/?authuser=2')).toBeUndefined()
+  })
+
+  it('prioritizes RPC-origin cookies over stale host-only web cookies so SAPISIDHASH matches the wire Cookie header', () => {
+    expect(ANTIGRAVITY_COOKIE_ORIGINS[ANTIGRAVITY_COOKIE_ORIGINS.length - 1]).toBe(ANTIGRAVITY_API_ORIGIN)
+    const groups = ANTIGRAVITY_COOKIE_ORIGINS.map((origin) => {
+      const shared = [{ name: 'SAPISID', value: 'fresh-domain-cookie' }, { name: 'SID', value: 'fresh-sid' }]
+      if (origin === ANTIGRAVITY_ORIGIN) return [{ name: 'SAPISID', value: 'stale-host-cookie' }, ...shared]
+      return shared
+    })
+    const merged = mergeAntigravityCookies(groups)
+    const headerFromMerged = buildSapisidAuthHeader(merged, ANTIGRAVITY_ORIGIN, 1700000000)
+    const headerFromApiJar = buildSapisidAuthHeader(groups[groups.length - 1]!, ANTIGRAVITY_ORIGIN, 1700000000)
+    expect(headerFromMerged).toBe(headerFromApiJar)
+  })
+
+  it('orders authuser candidates with the preferred and saved indices first, then falls back on 401', () => {
+    expect(buildAntigravityAuthUserCandidates('2', '1')).toEqual(['2', '1', '0', '3'])
+    expect(buildAntigravityAuthUserCandidates(undefined, undefined)).toEqual(['0', '1', '2', '3'])
+    expect(buildAntigravityAuthUserCandidates('invalid', '0')).toEqual(['0', '1', '2', '3'])
+  })
+
+  it('parses JSPB gRPC error envelopes and never mistakes them for a user profile', () => {
+    const envelope = [
+      16,
+      'Request is missing required authentication credential.',
+      [['type.googleapis.com/google.rpc.ErrorInfo', ['CREDENTIALS_MISSING', 'googleapis.com', [['service', 'aicode.googleapis.com']]]]]
+    ]
+    expect(parseJspbRpcError(envelope)).toEqual({
+      grpcCode: 16,
+      message: 'Request is missing required authentication credential.',
+      errorReason: 'CREDENTIALS_MISSING'
+    })
+    expect(parseUserProfile(envelope)).toBeNull()
+    expect(parseUserProfile(['not-an-email error message'])).toBeNull()
+    expect(parseJspbRpcError(['alice@example.com', ['pro', 'Pro']])).toBeNull()
+    expect(parseJspbRpcError([])).toBeNull()
   })
 })
 
@@ -338,7 +378,7 @@ describe('Antigravity session probing', () => {
     expect(fetchRpc.mock.calls.map(([, request]) => new Headers(request.headers).get('X-Goog-AuthUser'))).toEqual(['0', '1', '1'])
   })
 
-  it('preserves an explicitly selected account even if another index might sign in', async () => {
+  it('preserves an explicitly selected account when it authenticates but has no Antigravity profile yet', async () => {
     const { probeAntigravitySession } = await import('./antigravityClient')
     fetchRpc.mockResolvedValueOnce(Response.json([]))
 
@@ -347,6 +387,47 @@ describe('Antigravity session probing', () => {
     })
     expect(fetchRpc).toHaveBeenCalledOnce()
     expect(new Headers(fetchRpc.mock.lastCall?.[1].headers).get('X-Goog-AuthUser')).toBe('3')
+  })
+
+  it('falls back past a stale preferred/saved authuser index when Google returns HTTP 401 for that index', async () => {
+    const { getAntigravityAuthUser, probeAntigravitySession } = await import('./antigravityClient')
+    savedAuthUsers.set('stale-index', { name: 'botark-antigravity-authuser', value: '0' })
+    fetchRpc.mockImplementation(async (_url, request) => {
+      const index = new Headers(request.headers).get('X-Goog-AuthUser')
+      if (index !== '2') return Response.json([16, 'Unauthenticated'], { status: 401 })
+      return Response.json(['second@example.com', ['pro', 'Google AI Pro']])
+    })
+
+    await expect(probeAntigravitySession('stale-index', '0')).resolves.toMatchObject({
+      signedIn: true, profile: { email: 'second@example.com' }
+    })
+    expect(fetchRpc.mock.calls.map(([, request]) => new Headers(request.headers).get('X-Goog-AuthUser'))).toEqual(['0', '1', '2'])
+    await expect(getAntigravityAuthUser('stale-index')).resolves.toBe('2')
+  })
+
+  it('treats an HTTP 200 JSPB error envelope as unauthorized instead of signing in with the error text as the email', async () => {
+    const { probeAntigravitySession } = await import('./antigravityClient')
+    fetchRpc.mockImplementation(async () => Response.json([
+      16,
+      'Request is missing required authentication credential.',
+      [['type.googleapis.com/google.rpc.ErrorInfo', ['CREDENTIALS_MISSING', 'googleapis.com', []]]]
+    ]))
+
+    const probe = await probeAntigravitySession('http-200-error')
+    expect(probe.signedIn).toBe(false)
+    if (!probe.signedIn) expect(probe.message).toContain('HTTP 401')
+  })
+
+  it('explains when only document.cookie was pasted (signing cookie present, SID missing)', async () => {
+    const { probeAntigravitySession } = await import('./antigravityClient')
+    getCookies.mockImplementation(async (filter) =>
+      filter.url === ANTIGRAVITY_API_ORIGIN ? [{ name: 'SAPISID', value: 'only-sapisid' }] : []
+    )
+    fetchRpc.mockImplementation(async () => Response.json([16, 'Unauthenticated'], { status: 401 }))
+
+    const probe = await probeAntigravitySession('missing-sid')
+    expect(probe.signedIn).toBe(false)
+    if (!probe.signedIn) expect(probe.message).toContain('SID')
   })
 })
 

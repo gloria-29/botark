@@ -32,6 +32,15 @@ export interface GooglePlatformHint {
 }
 
 function resolvePlatformVersion(platform: NodeJS.Platform, releaseStr?: string): string {
+  if (platform === 'darwin' && releaseStr === undefined && process.platform === 'darwin') {
+    try {
+      const sysVersion = typeof process.getSystemVersion === 'function' ? process.getSystemVersion() : ''
+      const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(sysVersion)
+      if (match) return `${match[1]}.${match[2]}.${match[3] ?? '0'}`
+    } catch {
+      /* fall back to Darwin kernel release below */
+    }
+  }
   const effectiveRelease = releaseStr ?? (platform === process.platform ? osRelease() : '')
   if (platform === 'win32') {
     const match = /^10\.0\.(\d+)/.exec(effectiveRelease)
@@ -42,10 +51,13 @@ function resolvePlatformVersion(platform: NodeJS.Platform, releaseStr?: string):
     return '15.0.0'
   }
   if (platform === 'darwin') {
-    const major = Number(effectiveRelease.split('.')[0])
+    const match = /^(\d+)(?:\.(\d+))?/.exec(effectiveRelease)
+    const major = match ? Number(match[1]) : NaN
+    const minor = match?.[2] ? Number(match[2]) : 0
     if (Number.isFinite(major) && major >= 20) {
-      const macMajor = Math.max(14, major - 9)
-      return `${macMajor}.0.0`
+      // Darwin 24 = macOS 15, Darwin 25 = macOS 26, Darwin 27 = macOS 27.
+      const macMajor = major === 25 ? 26 : major >= 26 ? major : Math.max(11, major - 9)
+      return `${macMajor}.${minor}.0`
     }
     return '15.0.0'
   }

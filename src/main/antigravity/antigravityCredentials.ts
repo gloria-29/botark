@@ -2,6 +2,7 @@ import { session as electronSession, type Cookie, type CookiesSetDetails } from 
 import { createMutex } from '@shared/proxyPool'
 import { partitionForAccount } from '../webContentsViewManager'
 import { ANTIGRAVITY_AUTH_USER_HOST, probeAntigravitySession } from './antigravityClient'
+import { logAntigravityAuthDiagnostic, summarizeAntigravityCookies } from './antigravityDiagnostics'
 import {
   ANTIGRAVITY_COOKIE_ORIGINS,
   ANTIGRAVITY_ORIGIN,
@@ -27,6 +28,7 @@ interface CookieInput {
   hostOnly?: unknown
   sameSite?: unknown
   expirationDate?: unknown
+  expires?: unknown
   session?: unknown
 }
 
@@ -149,6 +151,35 @@ function cookieIdentity(cookie: CookiesSetDetails): string {
   return JSON.stringify([cookie.domain ?? new URL(cookie.url).hostname, cookie.path, cookie.name])
 }
 
+function parseRequestHeadersBlock(input: string): { cookies: CookieInput[]; authUser?: string } | undefined {
+  if (!input.includes('\n')) return undefined
+  const cookies: CookieInput[] = []
+  let authUser: string | undefined
+  for (const line of input.split(/\r?\n/)) {
+    const match = /^([A-Za-z0-9-]+):[ \t]*(.*)$/.exec(line.trim())
+    if (!match) continue
+    const name = match[1]!.toLowerCase()
+    const value = match[2]!.trim()
+    if (name === 'cookie') cookies.push(...parseCookieHeader(value))
+    else if (name === 'x-goog-authuser') authUser = parseAntigravityAuthUser(value)
+  }
+  return cookies.length > 0 ? { cookies, authUser } : undefined
+}
+
+function normalizeExportedExpiry(cookie: CookieInput): number | undefined {
+  if (cookie.session === true) return undefined
+  const raw = cookie.expirationDate ?? cookie.expires
+  if (typeof raw === 'number') {
+    // Some exporters emit milliseconds since epoch instead of seconds.
+    return raw > 1e11 ? Math.floor(raw / 1000) : raw
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed)) return Math.floor(parsed / 1000)
+  }
+  return undefined
+}
+
 export function parseAntigravityCredentials(
   rawInput: string,
   now = Date.now() / 1000
@@ -157,8 +188,9 @@ export function parseAntigravityCredentials(
   if (!input) throw new AntigravityCredentialError(invalidInput)
 
   const curl = /^curl(?:\.exe)?\s/i.test(input) ? parseCurl(input) : undefined
-  const json = input.startsWith('[') || input.startsWith('{') ? parseCookieJson(input) : undefined
-  const parsed = curl?.cookies ?? json?.cookies ?? parseCookieHeader(input)
+  const json = !curl && (input.startsWith('[') || input.startsWith('{')) ? parseCookieJson(input) : undefined
+  const headerBlock = !curl && !json ? parseRequestHeadersBlock(input) : undefined
+  const parsed = curl?.cookies ?? json?.cookies ?? headerBlock?.cookies ?? parseCookieHeader(input)
   const cookies = new Map<string, CookiesSetDetails>()
 
   for (const cookie of parsed) {
@@ -166,19 +198,22 @@ export function parseAntigravityCredentials(
     if (cookie.domain !== undefined && typeof cookie.domain !== 'string') continue
     const domain = cookie.domain?.trim().toLowerCase()
     const hostPrefix = cookie.name.startsWith('__Host-')
-    const host = domain?.replace(/^\./, '') ?? (hostPrefix ? curl?.host ?? antigravityHost : 'google.com')
+    const defaultHost = cookie.name === '__Host-GAPS' ? 'accounts.google.com' : antigravityHost
+    const host = domain?.replace(/^\./, '') ?? (hostPrefix ? curl?.host ?? defaultHost : 'google.com')
     if (!isCookieDomain(host)) continue
     const hostOnly = hostPrefix || cookie.hostOnly === true || (domain !== undefined && !domain.startsWith('.') && cookie.hostOnly !== false)
     const path = !hostPrefix && typeof cookie.path === 'string' && cookie.path.startsWith('/') ? cookie.path : '/'
-    const expirationDate = json?.hasMetadata
-      ? (cookie.session !== true && typeof cookie.expirationDate === 'number' ? cookie.expirationDate : undefined)
-      : Math.floor(now) + 30 * 86400
+    const expirationDate = json?.hasMetadata ? normalizeExportedExpiry(cookie) : Math.floor(now) + 30 * 86400
     if (expirationDate !== undefined && (!Number.isFinite(expirationDate) || expirationDate <= now)) continue
 
-    const sameSite = cookie.sameSite === 'none' || cookie.sameSite === 'no_restriction' ? 'no_restriction'
+    const sameSite = cookie.sameSite === 'none' || cookie.sameSite === 'no_restriction' || (!json?.hasMetadata && cookie.sameSite === undefined)
+      ? 'no_restriction'
       : cookie.sameSite === 'strict' || cookie.sameSite === 'unspecified' ? cookie.sameSite
         : 'lax'
     const normalizedDomain = hostOnly ? undefined : '.' + host
+    // SAPISID* cookies are intentionally not HttpOnly in Chrome so Antigravity's
+    // web client can read them via document.cookie to sign its own RPCs.
+    const signingCookie = isAntigravitySigningCookie(cookie.name)
     const details = {
       url: cookieUrl(host, path),
       domain: normalizedDomain,
@@ -186,7 +221,7 @@ export function parseAntigravityCredentials(
       value: cookie.value,
       path,
       secure: hostPrefix || cookie.name.startsWith('__Secure-') || sameSite === 'no_restriction' || cookie.secure !== false,
-      httpOnly: cookie.httpOnly !== false,
+      httpOnly: signingCookie ? false : cookie.httpOnly !== false,
       sameSite,
       expirationDate
     } satisfies CookiesSetDetails
@@ -198,7 +233,7 @@ export function parseAntigravityCredentials(
   if (!usable.some((cookie) => cookie.name && cookie.value && isAntigravitySigningCookie(cookie.name))) {
     throw new AntigravityCredentialError('缺少有效的 Google 登录 Cookie（SAPISID、__Secure-1PAPISID 或 __Secure-3PAPISID）。请从已登录的 Antigravity 请求重新复制。')
   }
-  return { cookies: usable, authUser: curl?.authUser }
+  return { cookies: usable, authUser: curl?.authUser ?? headerBlock?.authUser }
 }
 
 const credentialLocks = new Map<string, { run: ReturnType<typeof createMutex>; pending: number }>()
@@ -238,7 +273,17 @@ function toStoredCookieDetails(cookie: Cookie & { domain: string }): CookiesSetD
 
 /** Runs with the account's credential lock held. */
 export async function importAntigravityCredentials(accountId: string, rawInput: string): Promise<AntigravityUserProfile> {
-  const imported = parseAntigravityCredentials(rawInput)
+  let imported: ReturnType<typeof parseAntigravityCredentials>
+  try {
+    imported = parseAntigravityCredentials(rawInput)
+  } catch (error) {
+    logAntigravityAuthDiagnostic({
+      stage: 'import-verify',
+      outcome: 'invalid-input',
+      cookiePresence: summarizeAntigravityCookies([])
+    })
+    throw error
+  }
   const ses = electronSession.fromPartition(partitionForAccount(accountId))
   const snapshot = async () => (await ses.cookies.get({}))
     .filter((cookie): cookie is Cookie & { domain: string } => {
@@ -253,7 +298,7 @@ export async function importAntigravityCredentials(accountId: string, rawInput: 
     // Expire the exact domain and path. cookies.remove(url, name) can also remove matching siblings.
     for (const cookie of before) await ses.cookies.set({ ...cookie, expirationDate: 1 })
     for (const cookie of imported.cookies) await ses.cookies.set(cookie)
-    const probe = await probeAntigravitySession(accountId, imported.authUser)
+    const probe = await probeAntigravitySession(accountId, imported.authUser, 'import-verify')
     if (!probe.signedIn) {
       const failure = probe.reason === 'network' ? probe.message : probe.message + ' 请从已登录的 Antigravity 请求重新复制。'
       throw new AntigravityCredentialError(failure)

@@ -16,11 +16,15 @@ export const ANTIGRAVITY_ORIGIN = 'https://antigravity.google.com'
 export const ANTIGRAVITY_API_ORIGIN = 'https://aicode.clients6.google.com'
 export const ANTIGRAVITY_API_KEY = 'AIzaSyCUicsvglkMf8CM2MPlGjopIcIxu3VJEDU'
 export const ANTIGRAVITY_RPC_PREFIX = '/$rpc/google.gca.aicode.v1alpha.JetskiRemoteAgentProxyService'
+// Ordered from lowest to highest precedence when merging. The RPC endpoint
+// (`aicode.clients6.google.com`) comes last so SAPISIDHASH is always computed
+// from the exact cookies Chromium sends with the RPC request; a stale host-only
+// cookie on `antigravity.google.com` must never shadow the `.google.com` session.
 export const ANTIGRAVITY_COOKIE_ORIGINS = [
-  ANTIGRAVITY_API_ORIGIN,
   'https://accounts.google.com',
   'https://www.google.com',
-  ANTIGRAVITY_ORIGIN
+  ANTIGRAVITY_ORIGIN,
+  ANTIGRAVITY_API_ORIGIN
 ] as const
 
 const ALLOWED_DOMAINS = [
@@ -192,12 +196,52 @@ export function isAllowedAntigravityUrl(url: string): boolean {
 
 export const cleanAntigravityChromeUserAgent = cleanChromeUserAgentForGoogle
 
+export const ANTIGRAVITY_SIGNING_COOKIE_NAMES = ['SAPISID', '__Secure-1PAPISID', '__Secure-3PAPISID'] as const
+export const ANTIGRAVITY_SESSION_COOKIE_NAMES = ['SID', '__Secure-1PSID', '__Secure-3PSID'] as const
+
 export function isAntigravitySigningCookie(name: string): boolean {
-  return name === 'SAPISID' || name === '__Secure-1PAPISID' || name === '__Secure-3PAPISID'
+  return (ANTIGRAVITY_SIGNING_COOKIE_NAMES as readonly string[]).includes(name)
+}
+
+export function isAntigravitySessionCookie(name: string): boolean {
+  return (ANTIGRAVITY_SESSION_COOKIE_NAMES as readonly string[]).includes(name)
+}
+
+export function mergeAntigravityCookies(
+  cookieGroups: ReadonlyArray<ReadonlyArray<{ name: string; value: string }>>
+): Array<{ name: string; value: string }> {
+  const merged = new Map<string, string>()
+  for (const cookies of cookieGroups) {
+    const namesAtOrigin = new Set<string>()
+    for (const cookie of cookies) {
+      if (cookie.value && !namesAtOrigin.has(cookie.name)) {
+        namesAtOrigin.add(cookie.name)
+        merged.set(cookie.name, cookie.value)
+      }
+    }
+  }
+  return [...merged.entries()].map(([name, value]) => ({ name, value }))
 }
 
 export function parseAntigravityAuthUser(value: string | null | undefined): string | undefined {
   return value && /^(?:0|[1-9]\d{0,2})$/.test(value) ? value : undefined
+}
+
+export const ANTIGRAVITY_DEFAULT_AUTH_USER_INDICES = ['0', '1', '2', '3'] as const
+
+export function buildAntigravityAuthUserCandidates(
+  preferredAuthUser?: string,
+  savedAuthUser?: string
+): string[] {
+  const candidates: string[] = []
+  for (const value of [
+    parseAntigravityAuthUser(preferredAuthUser),
+    parseAntigravityAuthUser(savedAuthUser),
+    ...ANTIGRAVITY_DEFAULT_AUTH_USER_INDICES
+  ]) {
+    if (value !== undefined && !candidates.includes(value)) candidates.push(value)
+  }
+  return candidates
 }
 
 export function antigravityAuthUserFromUrl(rawUrl: string): string | undefined {
@@ -393,10 +437,43 @@ function parseMicrosMs(raw: unknown): number {
   return 0
 }
 
+export interface ParsedJspbRpcError {
+  grpcCode: number
+  message: string
+  errorReason?: string
+}
+
+/**
+ * Detects a JSPB error envelope (`[grpcCode, "message", [[typeUrl, [reason, domain, metadata]], ...]]`).
+ * Google OnePlatform can return these with a non-2xx HTTP status OR inside an HTTP 200 body.
+ */
+export function parseJspbRpcError(parsed: unknown): ParsedJspbRpcError | null {
+  const a = asArr(parsed)
+  if (!a || typeof a[0] !== 'number' || !Number.isInteger(a[0]) || a[0] < 1 || a[0] > 16) return null
+  if (a.length > 1 && typeof a[1] !== 'string') return null
+  const grpcCode = a[0]
+  const message = typeof a[1] === 'string' && a[1] ? a[1].slice(0, 260) : `gRPC error ${grpcCode}`
+  let errorReason: string | undefined
+  const details = asArr(a[2]) ?? []
+  for (const detail of details) {
+    const d = asArr(detail)
+    if (!d || getStr(d, 1) !== 'type.googleapis.com/google.rpc.ErrorInfo') continue
+    const info = asArr(getField(d, 2))
+    const reason = getStr(info, 1).trim()
+    if (/^[A-Z0-9_]{1,64}$/.test(reason)) {
+      errorReason = reason
+      break
+    }
+  }
+  return { grpcCode, message, errorReason }
+}
+
 export function parseUserProfile(raw: unknown): AntigravityUserProfile | null {
+  if (parseJspbRpcError(raw)) return null
   const a = asArr(raw)
   if (!a) return null
-  const email = getStr(a, 1).trim() || undefined
+  const rawEmail = getStr(a, 1).trim()
+  const email = /^[^\s@]+@[^\s@]+$/.test(rawEmail) ? rawEmail : undefined
   const plan = asArr(getField(a, 2))
   const planId = getStr(plan, 1).trim() || undefined
   const planDisplayName = getStr(plan, 2).trim() || undefined

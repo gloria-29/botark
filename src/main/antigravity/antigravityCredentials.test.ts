@@ -64,11 +64,47 @@ describe('Antigravity credential input', () => {
       JSON.stringify({ cookieHeader: 'SAPISID=fixture==; __Secure-1PAPISID=fixture-1p; SID=fixture-sid' })
     ]) {
       expect(parseAntigravityCredentials(input).cookies).toMatchObject([
-        { name: 'SAPISID', value: 'fixture==', domain: '.google.com', secure: true, httpOnly: true },
-        { name: '__Secure-1PAPISID', value: 'fixture-1p', domain: '.google.com', secure: true },
-        { name: 'SID', value: 'fixture-sid', domain: '.google.com' }
+        { name: 'SAPISID', value: 'fixture==', domain: '.google.com', secure: true, httpOnly: false },
+        { name: '__Secure-1PAPISID', value: 'fixture-1p', domain: '.google.com', secure: true, httpOnly: false },
+        { name: 'SID', value: 'fixture-sid', domain: '.google.com', httpOnly: true }
       ])
     }
+  })
+
+  it('extracts Cookie and X-Goog-AuthUser from a multi-line DevTools request-headers copy', () => {
+    const input = [
+      ':authority: aicode.clients6.google.com',
+      ':method: POST',
+      'accept: */*',
+      'authorization: SAPISIDHASH 1700000000_deadbeef',
+      'content-type: application/json+protobuf',
+      'cookie: SID=fixture-sid; SAPISID=fixture-sapisid; __Secure-1PSID=fixture-1psid',
+      'origin: https://antigravity.google.com',
+      'x-goog-authuser: 1'
+    ].join('\r\n')
+    const parsed = parseAntigravityCredentials(input)
+    expect(parsed.authUser).toBe('1')
+    expect(parsed.cookies).toMatchObject([
+      { name: 'SID', value: 'fixture-sid', domain: '.google.com', sameSite: 'no_restriction' },
+      { name: 'SAPISID', value: 'fixture-sapisid', domain: '.google.com', httpOnly: false },
+      { name: '__Secure-1PSID', value: 'fixture-1psid', domain: '.google.com' }
+    ])
+  })
+
+  it('normalizes millisecond and ISO expiry fields and scopes __Host-GAPS to accounts.google.com', () => {
+    const json = JSON.stringify([
+      { name: 'SAPISID', value: 'fixture', domain: '.google.com', expirationDate: 2_000_000_000_000 },
+      { name: 'SID', value: 'fixture-sid', domain: '.google.com', expires: '2033-05-18T03:33:20.000Z' }
+    ])
+    expect(parseAntigravityCredentials(json, 1000).cookies).toMatchObject([
+      { name: 'SAPISID', expirationDate: 2_000_000_000 },
+      { name: 'SID', expirationDate: 2_000_000_000 }
+    ])
+    const gaps = parseAntigravityCredentials('SAPISID=fixture; __Host-GAPS=gaps-value').cookies
+    expect(gaps).toMatchObject([
+      { name: 'SAPISID', domain: '.google.com' },
+      { name: '__Host-GAPS', url: 'https://accounts.google.com/', domain: undefined }
+    ])
   })
 
   it('imports Bash cURL header and cookie flags and uses the request account index', () => {
@@ -132,7 +168,8 @@ describe('Antigravity credential input', () => {
   it.each([
     'NID=fixture; SID=fixture',
     'SAPISID=',
-    'Cookie: SAPISID=first\r\nX-Header: injected',
+    'SAPISID=first\r\ninjected',
+    '[{"name":"SAPISID","value":"bad\\rvalue"}]',
     '[{"name":"SAPISID","value":"fixture","domain":"google.com.example.org"}]',
     'curl https://antigravity.google.com/ --cookie /some/local/file'
   ])('requires a valid signing cookie from supported input (%s)', (input) => {

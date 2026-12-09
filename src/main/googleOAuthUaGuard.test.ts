@@ -14,6 +14,7 @@ import {
   installGoogleOAuthHeaderGuard,
   isGoogleAuthHostUrl,
   isGoogleBlockedOrPasskeyText,
+  resolvePlatformHint,
   sanitizeGoogleRequestHeaders,
   setGoogleFirefoxCompatMode
 } from './googleOAuthUaGuard'
@@ -90,6 +91,13 @@ describe('googleOAuthUaGuard', () => {
       'X11; Linux x86_64'
     )
     expect(buildChromeClientHints('145.1.2.3', 'win32').uaDataPlatform).toBe('Windows')
+  })
+
+  it('maps modern macOS / Darwin versions accurately for Sec-CH-UA-Platform-Version', () => {
+    expect(resolvePlatformHint('darwin', 'arm64', '24.6.0').platformVersion).toBe('15.6.0')
+    expect(resolvePlatformHint('darwin', 'arm64', '25.1.0').platformVersion).toBe('26.1.0')
+    expect(resolvePlatformHint('darwin', 'arm64', '27.2.0').platformVersion).toBe('27.2.0')
+    expect(resolvePlatformHint('darwin', 'arm64', '25.1.0').architecture).toBe('arm')
   })
 
   it('covers all 6+ Google OAuth domains and installs headers + preload idempotently', () => {

@@ -17,6 +17,7 @@ import {
   cleanChromeUserAgentForGoogle,
   GOOGLE_BLOCK_CHECK_SCRIPT,
   installGoogleOAuthHeaderGuard,
+  isGoogleAuthHostUrl,
   isGoogleFirefoxCompatMode,
   isGoogleBlockedOrPasskeyText,
   setGoogleFirefoxCompatMode
@@ -126,7 +127,7 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
   installGoogleOAuthHeaderGuard(ses)
 
   // Already signed in on this partition?
-  const already = await withAntigravityCredentials(accountId, () => probeAntigravitySession(accountId))
+  const already = await withAntigravityCredentials(accountId, () => probeAntigravitySession(accountId, undefined, 'open-login'))
   if (!ownsAttempt()) return
   if (already.signedIn) {
     const cookieNames = await listAntigravityCookieNames(accountId)
@@ -286,7 +287,7 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
       await withAntigravityCredentials(accountId, async () => {
         if (!ownsAttempt() || win.isDestroyed()) return
         const authUser = preferredAuthUser
-        const probe = await probeAntigravitySession(accountId, authUser)
+        const probe = await probeAntigravitySession(accountId, authUser, 'login-probe')
         if (authUser !== preferredAuthUser || win.isDestroyed() || !ownsAttempt()) return
         if (!probe.signedIn) {
           if (probe.reason !== 'no-cookies') await showProbeFailure(probe.message)
@@ -337,6 +338,7 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
   const onNav = (wc: WebContents, url = wc.getURL()) => {
     const authUser = antigravityAuthUserFromUrl(url)
     if (authUser !== undefined) preferredAuthUser = authUser
+    else if (isGoogleAuthHostUrl(url)) preferredAuthUser = undefined
     void finishIfSignedIn()
     void maybeShowGoogleFallbackBanner(wc)
   }
@@ -388,7 +390,7 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
       return
     }
     void finishIfSignedIn()
-  }, 1500)
+  }, 2500)
 
   win.on('closed', () => {
     clearInterval(poll)
@@ -402,7 +404,7 @@ export async function openAntigravityLoginWindow(accountId: string, parent?: Bro
     if (!wasTracked || settling || !ownsAttempt()) return
     void withAntigravityCredentials(accountId, async () => {
       if (!ownsAttempt()) return
-      const probe = await probeAntigravitySession(accountId, preferredAuthUser)
+      const probe = await probeAntigravitySession(accountId, preferredAuthUser, 'login-close')
       if (!ownsAttempt()) return
       if (probe.signedIn) {
         const cookieNames = await listAntigravityCookieNames(accountId)
