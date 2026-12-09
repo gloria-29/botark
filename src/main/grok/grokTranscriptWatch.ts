@@ -10,6 +10,24 @@ export function grokSeq(value: unknown): bigint {
   catch { return 0n }
 }
 
+const CURSOR_HINT_KEYS = [
+  'oldestAvailableUpdatedSeq', 'oldest_available_updated_seq',
+  'minUpdatedSeq', 'min_updated_seq',
+  'currentUpdatedSeq', 'current_updated_seq',
+  'oldestAvailableSeq', 'oldest_available_seq',
+  'updatedSeq', 'updated_seq'
+] as const
+
+/** Largest sequence watermark advertised by a `cursor_too_old` recovery frame, if any. */
+export function grokCursorRecoveryHint(frame: Record<string, unknown>): string {
+  let max = 0n
+  for (const key of CURSOR_HINT_KEYS) {
+    const value = grokSeq(frame[key])
+    if (value > max) max = value
+  }
+  return max.toString()
+}
+
 export function matchesGrokScope(row: Record<string, unknown>, agentId: string, sessionId: string, inherit = false): boolean {
   const agent = row['agentId']
   const wireAgent = row['agent_id']
@@ -110,6 +128,15 @@ export class GrokEntryRevisions {
   private readonly seen = new Map<string, EntryRevision>()
 
   clear(): void { this.seen.clear() }
+
+  /** Entry ids observed in the current generation that have not been deleted. */
+  liveIds(): string[] {
+    const ids: string[] = []
+    for (const [id, revision] of this.seen) {
+      if (!revision.deleted) ids.push(id)
+    }
+    return ids
+  }
 
   check(entry: ParsedGrokTranscriptEntry): EntryRevision | undefined {
     const seq = grokSeq(entry.updatedSeq)

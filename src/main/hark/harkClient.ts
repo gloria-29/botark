@@ -1621,8 +1621,12 @@ export async function readHarkStream(
     const response = await ses.fetch(url.toString(), { credentials: 'include', signal: streamSignal, headers: harkClientHeaders({
       Accept: 'text/event-stream', 'Cache-Control': 'no-cache'
     }) })
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      throw new HarkApiError(response.status, text || response.statusText)
+    }
     reader = response.body?.getReader()
-    if (!response.ok || !reader || !response.headers.get('content-type')?.includes('text/event-stream')) {
+    if (!reader || !response.headers.get('content-type')?.includes('text/event-stream')) {
       throw new Error('Hark project stream unavailable')
     }
     while (!streamSignal.aborted) {
@@ -1759,23 +1763,28 @@ export async function watchHarkConversationSync(
     let cursor: string | undefined
     let floor: string | undefined
     let first = true
+    let failures = 0
     const pollMgr = randomUUID()
     while (!signal.aborted) {
+      let waitMs = 1200
       try {
         const pollRes = await pollHarkConversation(ses, conversationId, pollMgr, { first, cursor, floor, signal })
-        if (pollRes && Array.isArray(pollRes.frames)) {
+        if (pollRes && typeof pollRes === 'object') {
+          failures = 0
           first = false
           if (pollRes.cursor) cursor = pollRes.cursor
           if (pollRes.floor) floor = pollRes.floor
-          for (const frame of pollRes.frames) {
+          for (const frame of Array.isArray(pollRes.frames) ? pollRes.frames : []) {
             onFrame(frame)
             if (signal.aborted) return
           }
         }
-      } catch {
-        /* ignore transient poll error */
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof HarkApiError && error.status === 401) throw error
+        waitMs = Math.min(10_000, 1200 * Math.pow(2, Math.min(failures++, 4)))
       }
-      if (!signal.aborted) await delay(1200, undefined, { signal })
+      if (!signal.aborted) await delay(waitMs, undefined, { signal })
     }
   }
 
@@ -1784,7 +1793,9 @@ export async function watchHarkConversationSync(
     const ses = await preparedSessionForAccount(accountId)
     try {
       await readHarkStream(ses, conversationId, managerId, 'initial', signal, onFrame, opts.idleTimeoutMs)
-    } catch {
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof HarkApiError && error.status === 401) throw error
       // The SSE reader is closed before the poller can take over the reducer.
     }
     if (!signal.aborted) {

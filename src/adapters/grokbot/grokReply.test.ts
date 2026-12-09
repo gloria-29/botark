@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { extractReplyText, GrokBotAdapter } from './GrokBotAdapter'
+import type { GrokMainEvent } from '@shared/ipc'
+import { applyGrokRosterDelta, extractReplyText, GrokBotAdapter } from './GrokBotAdapter'
 import type { GrokRequest } from './grokRequests'
 
 const page = (...entries: Array<Record<string, unknown>>) => ({ entries })
@@ -124,4 +125,83 @@ it.each(['sendUserMessage', 'watchUntilReply'] as const)('propagates Stop to the
   await rejected
   expect(requestId).toEqual(expect.any(String))
   expect(rpc.mock.calls.at(-1)?.[0]).toEqual({ accountId: message.accountId, op: 'cancelRequest', requestId })
+})
+
+describe('applyGrokRosterDelta', () => {
+  it('upserts new agents, patches existing ones without wiping omitted fields, and deletes removed agents', () => {
+    const initial = [{ id: 'a', name: 'Alpha', description: 'Keeps context', avatarColor: 'violet' }]
+    const created = applyGrokRosterDelta(initial, {
+      kind: 'CREATED', agentId: 'b', agent: { id: 'b', name: 'Beta', avatar_color: 'amber' }
+    })
+    expect(created?.map((a) => a.id)).toEqual(['a', 'b'])
+    expect(created?.[1]).toMatchObject({ id: 'b', name: 'Beta', avatarColor: 'amber' })
+
+    const updated = applyGrokRosterDelta(created!, {
+      kind: 'UPDATED', agentId: 'a', agent: { id: 'a', name: 'Alpha Renamed' }
+    })
+    expect(updated?.[0]).toMatchObject({
+      id: 'a', name: 'Alpha Renamed', description: 'Keeps context', avatarColor: 'violet'
+    })
+
+    const deleted = applyGrokRosterDelta(updated!, { kind: 'DELETED', agentId: 'b' })
+    expect(deleted?.map((a) => a.id)).toEqual(['a'])
+  })
+
+  it('returns undefined when a non-delete frame omits the agent payload', () => {
+    expect(applyGrokRosterDelta([], { kind: 'UPDATED', agentId: 'a' })).toBeUndefined()
+  })
+})
+
+it('applies roster_changed stream payloads to the cached roster without a ListGrokBotAgents round-trip', async () => {
+  let emit: (event: GrokMainEvent) => void = () => undefined
+  const rpc = vi.fn(async (req: GrokRequest) => {
+    if (req.op === 'listAgents') {
+      return { ok: true, data: { agents: [{ id: 'a', name: 'Alpha', description: 'Original' }] } }
+    }
+    return { ok: true, data: {} }
+  })
+  vi.stubGlobal('window', { electron: { grok: {
+    onEvent: (cb: (event: GrokMainEvent) => void) => { emit = cb; return () => undefined },
+    rpc
+  } } })
+  const adapter = new GrokBotAdapter()
+  adapter.setAuth({ accountId: 'acc-roster', signedIn: true })
+  await adapter.refreshAgents('acc-roster')
+  expect(rpc).toHaveBeenCalledOnce()
+
+  emit({
+    type: 'roster_changed', accountId: 'acc-roster', kind: 'UPDATED',
+    agentId: 'a', agent: { id: 'a', name: 'Alpha v2' }
+  })
+  emit({
+    type: 'roster_changed', accountId: 'acc-roster', kind: 'CREATED',
+    agentId: 'b', agent: { id: 'b', name: 'Beta' }
+  })
+  expect(adapter.listCachedAgents('acc-roster')).toEqual([
+    { id: 'a', name: 'Alpha v2', description: 'Original', isGroup: false, awaitingUserResponse: false },
+    expect.objectContaining({ id: 'b', name: 'Beta' })
+  ])
+  expect(rpc).toHaveBeenCalledOnce()
+
+  emit({ type: 'roster_changed', accountId: 'acc-roster', kind: 'DELETED', agentId: 'a' })
+  expect(adapter.listCachedAgents('acc-roster').map((a) => a.id)).toEqual(['b'])
+  expect(rpc).toHaveBeenCalledOnce()
+})
+
+it('reuses the seeded watch watermark before sending and skips the extra ListGrokBotTranscriptEntries call', async () => {
+  const rpc = vi.fn(async (req: GrokRequest) => {
+    if (req.op === 'listAgents') return { ok: true, data: { agents: [{ id: 'agent' }] } }
+    if (req.op === 'ensureWatch') return { ok: true, data: { watching: true, watermark: '42' } }
+    if (req.op === 'watchUntilReply') return { ok: true, data: { messages: [{ messageId: 'grok_r1', text: 'hi' }] } }
+    return { ok: true, data: {} }
+  })
+  const adapter = setupGrok(rpc)
+  await adapter.sendMessage({ ...message, conversationId: 'conv-direct' })
+
+  expect(rpc.mock.calls.some(([req]) => req.op === 'listTranscriptEntries')).toBe(false)
+  const ops = rpc.mock.calls.map(([req]) => req.op)
+  expect(ops.indexOf('ensureWatch')).toBeLessThan(ops.indexOf('sendUserMessage'))
+  expect(rpc.mock.calls.find(([req]) => req.op === 'watchUntilReply')?.[0]).toMatchObject({
+    afterUpdatedSeq: '42'
+  })
 })

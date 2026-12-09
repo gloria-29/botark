@@ -2228,8 +2228,8 @@ export const useBotStore = create<BotHubState>()(
       }
 
       let agents = adapter.listCachedAgents?.(accountId) ?? []
-      if (agents.length === 0 && adapter.refreshAgents) {
-        agents = await adapter.refreshAgents(accountId).catch(() => [])
+      if ((agents.length === 0 || opts?.includeDismissed) && adapter.refreshAgents) {
+        agents = await adapter.refreshAgents(accountId).catch(() => agents)
       }
 
       const authSt =

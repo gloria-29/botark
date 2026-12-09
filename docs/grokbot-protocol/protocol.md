@@ -8,7 +8,7 @@
 
 ## 0. 一句话结论
 
-**Grok Bot 不是普通网页聊天，而是 Cursor 系 Electron 桌面客户端（`sand`），通过 ConnectRPC 调 `https://api2.cursor.sh` 上的 `aiserver.v1.GrokBotService`（约 414 个 RPC），并为每个 Bot 租用远端 Linux 沙盒 VM（`*.us12.cursorvm.com` WSS）。**
+**Grok Bot 不是普通网页聊天，而是 Cursor 系 Electron 桌面客户端（`sand`），通过 ConnectRPC 调 `https://api2.cursor.sh` 上的 `aiserver.v1.GrokBotService`（`0.79.3` 共 464 个 RPC），并为每个 Bot 租用远端 Linux 沙盒 VM（`*.us12.cursorvm.com` WSS）。**
 
 ```
 Grok Bot.app (Electron)
@@ -98,7 +98,7 @@ Grok Bot.app (Electron)
   例：语音 `/aiserver.v1.GrokBotService/VoiceCallHarnessSession`
 - 错误：`ConnectError`；自动化失败提示头 `x-automation-failure-hint`（如 `CLOUD_AGENT_STORAGE_DISABLED`、`SAND_BOX_BLOCKED`、`CONCURRENT_LIMIT_EXCEEDED`…）
 
-**完整方法表**：`samples/grokbot_service_methods_full.json`（414）、`sandbox_service_methods_full.json`（55）、`agentstore_service_methods_full.json`（25）。  
+**完整方法表**：`samples/grokbot_service_methods_full.json`（464）、`sandbox_service_methods_full.json`（55）、`agentstore_service_methods_full.json`（25）。  
 注意：`typeName:"aiserver.v1.GrokBotService"` 代码块内也编入了大量 `EnsureSandBox*`（与独立 `SandBoxService` 有重叠/并存，以 asar 为准）。
 
 流式（ServerStreaming）在 GrokBotService 块内至少包括：
@@ -303,7 +303,7 @@ Host capabilities 缓存示例：
 
 **已完成（证据充分）：**
 
-1. 完整摸清 sand 架构、414 RPC 目录、本地 blob 键空间、roster/transcript 形状。  
+1. 完整摸清 sand 架构、464 RPC 目录、本地 blob 键空间、roster/transcript 形状。  
 2. 备份 44 个 `.blob` → Antigravity `scratch/persistence-backup/`。  
 3. 生成 `./grokbot-migration/`：`MASTER_MIGRATION.md`、`ALL_MEMORIES_IMPORT.md`、`manifest.json`、每 Bot 的 `BOOTSTRAP.md` / `recipe.json` / `transcript.md|json`、`sync_local_persistence.py`。  
 4. 明确：**仅 re-key `.blob` 会被 `ListGrokBotAgents` 冲掉**；正确路径是新账号上 `CreateAgent`/`CreateGrokBotAgentFromTemplate` + 记忆/skill/routine 写入，再可选 `CommitGrokBotTranscriptEntries` 或 BOOTSTRAP 气泡回放。  
@@ -357,12 +357,22 @@ Host capabilities 缓存示例：
 ## 10. `0.79.3` 全协议升级与 BotArk 落地清单（2026-11-11）
 
 1. **真实请求头与双轨鉴权**：
-   - 真实 `User-Agent`: `Mozilla/5.0 ... AppleWebKit/537.36 (KHTML, like Gecko) Sand/0.79.3 Safari/537.36`（无 `Chrome/` / `Electron/` 伪装，无 `sec-fetch-*`）。
-   - 必带请求头：`x-cursor-client-type: "sand"`、`x-cursor-client-version: "0.79.3"`、`x-sand-box-namespace: "prod"`、`x-cursor-checksum`、`x-cursor-timezone`、`x-request-id`、`x-ghost-mode`。
+   - 应用 bundle 版本为 **`0.79.3`**，其内置 sand 客户端协议版本为 **`1.1.0`**（`GROK_SAND_CLIENT_VERSION`）。
+   - 真实 `User-Agent`: `Mozilla/5.0 ... AppleWebKit/537.36 (KHTML, like Gecko) Sand/1.1.0 Safari/537.36`（无 `Chrome/` / `Electron/` 伪装，无 `sec-fetch-*`）。
+   - 必带请求头：`x-cursor-client-type: "sand"`、`x-cursor-client-version: "1.1.0"`、`x-sand-box-namespace: "prod"`、`x-cursor-checksum`、`x-cursor-timezone`、`x-request-id`、`x-ghost-mode`。
    - 支持 WorkOS Sand PKCE 轮询（`/auth/poll` + `/oauth/token`）、**xAI Identity OAuth2**（`xaiAccessToken` + `${xaiIssuer}/oauth2/token`）以及 **API Key 兑换**（`POST /auth/exchange_user_api_key`）。
-   - 全链路走单账号 `proxyFetch`，Bearer Token 严格隔离在 Electron 主进程 `safeStorage`，不再向 Renderer 暴露。
+   - 全链路走单账号 `proxyFetch`，Bearer Token 严格隔离在 Electron 主进程 `safeStorage`，不再向 Renderer 暴露；常驻流与 unary RPC 在 401 时均会去重刷新 access token。
 2. **账号级常驻 `WatchGrokBotTranscripts` 多路复用流（12 种帧）**：
-   - 完整解析 `rows`（多气泡流式与撤回 `deletes`）、`agent_state`（运行/输入中/工具进度/子代理数/等待原因）、`turn_failed`、`roster_changed`、`computer_actions`、`box_state`、`page_title_changed`、`cursor_too_old`（自动回拉 `ListGrokBotTranscriptEntries` 补洞）、`cleared`（世代重置）与 `absolute_lifetime_ms` 无感续接。
+   - `rows`：多气泡流式更新与撤回 `deletes`（转为 `message_deleted`）。
+   - `agent_state`：运行/输入中/工具进度/子代理数/等待原因。
+   - `turn_failed`：配额、限流、策略拒绝或 harness 失败，路由到对应会话。
+   - `roster_changed`：帧内已携带完整 `GrokBotAgent`，直接增量更新本地 roster 缓存并增删对应 cursor；仅在删除/缺少 `agent` 字段时回退 `ListGrokBotAgents`。
+   - `cleared`：世代（generation）递增时清空旧世代条目（发送 `message_deleted`）并重置 seq 游标。
+   - `cursor_too_old`：以本地游标为下界回拉 `ListGrokBotTranscriptEntries` 补洞，同时参考服务端返回的最小可用水位（如 `oldest_available_updated_seq`）推进订阅游标，保证游标单调不回退；若同一水位重复过期则指数退避而非空转重连。
+   - `absolute_lifetime_ms`：在流到期前 3 秒主动无感续接。
+   - `access_denied`：针对单个 Agent 的拒绝仅摘除该 Agent 的订阅游标（避免整个账号多路复用流被反复拒绝），账号级拒绝则触发鉴权刷新与退避。
+   - 其余帧：`box_state`、`page_title_changed`、`ping`、`computer_actions`。
+   - 限流与服务端忙（HTTP 429 / Connect `RetryInfo.retryDelay`）遵循 `Retry-After` / `retryDelay` 退避。
 3. **三段式多模态附件上传与预签名读取**：
    - 上传：`BeginGrokBotAttachmentUpload`（支持 `SINGLE_PUT` 与 `MULTIPART`）→ `PresignGrokBotAttachmentUploadParts` + PUT → `CompleteGrokBotAttachmentUpload` 返回 `alias` 填入 `SendGrokBotUserMessage.attachment_paths`。
    - 读取：`ResolveGrokBotAttachmentReads` 预签名 URL 缓存 + 主进程代理下载；右侧文件库支持 `BeginGrokBotAgentFileUpload` / `FinishGrokBotAgentFileUpload` 以及 `AgentStoreService.ReadAgentStoreFile` 分屏画布预览。

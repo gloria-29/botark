@@ -286,4 +286,47 @@ describe('GrokConnectClient (Sand 0.79.3 wire protocol)', () => {
     expect(seen).toEqual([expected])
     expect(elapsedMs).toBeLessThan(500)
   })
+
+  it('surfaces Retry-After and Connect RetryInfo on rate-limited stream calls and trailers', async () => {
+    const rateLimited = new GrokConnectClient({
+      auth: { accessToken: 'fixture' },
+      fetchImpl: async () => new Response(
+        JSON.stringify({
+          code: 'resource_exhausted',
+          details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '7.5s' }]
+        }),
+        { status: 429, headers: { 'retry-after': '4', 'content-type': 'application/json' } }
+      )
+    })
+    const httpErr = await rateLimited.watchTranscripts({ cursors: [] }).next().catch((error: unknown) => error)
+    expect(httpErr).toBeInstanceOf(GrokConnectError)
+    expect((httpErr as GrokConnectError).retryAfterMs).toBe(4000)
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encodeConnectFrame(0x02, {
+          error: {
+            code: 'resource_exhausted',
+            message: 'quota',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '9s' }]
+          }
+        }))
+        controller.close()
+      }
+    })
+    const streamClient = new GrokConnectClient({
+      auth: { accessToken: 'fixture' },
+      fetchImpl: async () => new Response(stream)
+    })
+    const streamErr = await (async () => {
+      try {
+        for await (const _frame of streamClient.watchTranscripts({ cursors: [] })) { /* drain */ }
+        return undefined
+      } catch (error) {
+        return error
+      }
+    })()
+    expect(streamErr).toBeInstanceOf(GrokConnectError)
+    expect((streamErr as GrokConnectError).retryAfterMs).toBe(9000)
+  })
 })

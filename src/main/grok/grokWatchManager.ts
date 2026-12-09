@@ -18,14 +18,14 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared/ipc'
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
-import type { GrokConnectClient } from './connectClient'
+import { GrokConnectError, isGrokAuthError, type GrokConnectClient } from './connectClient'
 import {
   asObj, str,
   type GrokPendingApprovalItem,
   type ParsedGrokTranscriptEntry
 } from './grokTranscriptDecoder'
 import {
-  compareGrokEntries, GrokEntryRevisions, grokRows, grokSeq, grokSessionKey,
+  compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokRows, grokSeq, grokSessionKey,
   hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 
@@ -51,6 +51,7 @@ export interface GrokAccountWatchHandle {
   stop: () => void
   rebindNetwork: () => void
   watchesSession: (agentId: string, sessionId: string) => boolean
+  getWatermark: (agentId: string, sessionId: string) => string | undefined
   updateTargets: (
     agentIds?: string[],
     conversationMap?: Record<string, string | string[]>,
@@ -114,6 +115,7 @@ const watches = new Map<string, AccountWatchController>()
 class AccountWatchController implements GrokAccountWatchHandle {
   readonly accountId: string
   private readonly createClient: () => Promise<GrokConnectClient>
+  private readonly refreshAuth?: (rejectedAccessToken?: string) => Promise<unknown>
   private readonly emit: (event: GrokMainEvent) => void
   private readonly cursors = new Map<string, AgentCursorState>()
   private readonly conversations = new Map<string, { agentId: string; sessionId: string }>()
@@ -128,14 +130,18 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private currentAbort: AbortController | null = null
   private loopPromise: Promise<void> | null = null
   private restartRequested = false
+  private lastRefreshedToken?: string
+  private authRefreshInFlight?: Promise<boolean>
 
   constructor(opts: {
     accountId: string
     createClient: () => Promise<GrokConnectClient>
+    refreshAuth?: (rejectedAccessToken?: string) => Promise<unknown>
     emit: (event: GrokMainEvent) => void
   }) {
     this.accountId = opts.accountId
     this.createClient = opts.createClient
+    this.refreshAuth = opts.refreshAuth
     this.emit = opts.emit
   }
 
@@ -175,6 +181,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   watchesSession(agentId: string, sessionId: string): boolean {
     return this.cursors.has(grokSessionKey(agentId, sessionId))
+  }
+
+  getWatermark(agentId: string, sessionId: string): string | undefined {
+    const cursor = this.cursors.get(grokSessionKey(agentId, sessionId))
+    if (!cursor?.seeded || cursor.backfillMinSeq !== undefined) return undefined
+    return cursor.afterUpdatedSeq
   }
 
   updateTargets(
@@ -266,7 +278,12 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   restartIdentity(): AccountWatchController {
     this.stop()
-    const next = new AccountWatchController({ accountId: this.accountId, createClient: this.createClient, emit: this.emit })
+    const next = new AccountWatchController({
+      accountId: this.accountId,
+      createClient: this.createClient,
+      refreshAuth: this.refreshAuth,
+      emit: this.emit
+    })
     next.broadcastApprovals()
     next.triggerReconnect()
     return next
@@ -409,6 +426,9 @@ class AccountWatchController implements GrokAccountWatchHandle {
             await this.applyEntry(client, cursor, entry, signal, publish)
           }
           cursor.afterUpdatedSeq = maxSeqStr(cursor.afterUpdatedSeq, data.watermark)
+          if (cursor.backfillMinSeq !== undefined) {
+            cursor.afterUpdatedSeq = maxSeqStr(cursor.afterUpdatedSeq, cursor.backfillMinSeq)
+          }
           cursor.backfillMinSeq = undefined
           cursor.seeded = true
         } catch (error) {
@@ -435,38 +455,77 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
   }
 
+  private recoverAuth(rejectedToken: string | undefined): Promise<boolean> {
+    if (!this.refreshAuth || this.stopped) return Promise.resolve(false)
+    if (rejectedToken && this.lastRefreshedToken === rejectedToken) return Promise.resolve(false)
+    if (this.authRefreshInFlight) return this.authRefreshInFlight
+    const attempt = (async () => {
+      try {
+        const result = await this.refreshAuth!(rejectedToken)
+        if (rejectedToken) this.lastRefreshedToken = rejectedToken
+        const nextToken = (result as { tokens?: { accessToken?: string } } | null | undefined)?.tokens?.accessToken
+        return Boolean(nextToken && nextToken !== rejectedToken)
+      } catch {
+        if (rejectedToken) this.lastRefreshedToken = rejectedToken
+        return false
+      }
+    })()
+    this.authRefreshInFlight = attempt
+    return attempt.finally(() => {
+      if (this.authRefreshInFlight === attempt) this.authRefreshInFlight = undefined
+    })
+  }
+
   private async runLoop(): Promise<void> {
     let consecutiveFailures = 0
     while (!this.stopped) {
       this.restartRequested = false
       const ac = new AbortController()
+      const streamAc = new AbortController()
+      const abortStream = () => streamAc.abort()
+      ac.signal.addEventListener('abort', abortStream, { once: true })
       this.currentAbort = ac
       let lifetimeTimer: ReturnType<typeof setTimeout> | undefined
       const started = Date.now()
+      let client: GrokConnectClient | undefined
+      let streamError: unknown
       try {
-        const client = await this.createClient()
-        ac.signal.throwIfAborted()
-        await this.seedWatermarks(client, ac.signal)
-        ac.signal.throwIfAborted()
+        client = await this.createClient()
+        streamAc.signal.throwIfAborted()
+        await this.seedWatermarks(client, streamAc.signal)
+        streamAc.signal.throwIfAborted()
         const cursors = [...this.cursors.values()].map((c) => ({
           agent_id: c.agentId, generation: c.generation, after_updated_seq: c.afterUpdatedSeq, session_id: c.sessionId
         }))
-        for await (const frame of client.watchTranscripts({ cursors }, ac.signal)) {
-          if (ac.signal.aborted) break
+        for await (const frame of client.watchTranscripts({ cursors }, streamAc.signal)) {
+          if (streamAc.signal.aborted) break
           const lifetimeMs = Number(frame['absolute_lifetime_ms'] ?? frame['absoluteLifetimeMs'] ?? 0)
           if (lifetimeMs > 5_000 && !lifetimeTimer) {
             lifetimeTimer = setTimeout(() => this.triggerReconnect(), Math.max(5_000, lifetimeMs - 3_000))
           }
-          await this.handleFrame(client, frame, ac.signal)
+          await this.handleFrame(client, frame, streamAc.signal)
         }
-      } catch {
-        // Failed and unexpectedly closed streams use the same backoff.
+      } catch (error) {
+        streamError = error
       } finally {
         clearTimeout(lifetimeTimer)
+        ac.signal.removeEventListener('abort', abortStream)
+        streamAc.abort()
       }
-      if (!this.stopped && !this.restartRequested) {
+      const refreshed = !this.stopped && !this.restartRequested && isGrokAuthError(streamError)
+        ? await this.recoverAuth(client?.accessToken)
+        : false
+      if (!this.stopped && !this.restartRequested && !refreshed) {
         if (Date.now() - started > 30_000) consecutiveFailures = 0
-        const backoffMs = Math.min(20_000, Math.round(1_200 * Math.pow(1.7, consecutiveFailures++)))
+        const authFailure = isGrokAuthError(streamError) ||
+          (streamError instanceof GrokConnectError &&
+            (streamError.status === 403 || streamError.code === 'not-connected' || streamError.code === 'permission_denied'))
+        const baseMs = authFailure
+          ? Math.min(60_000, Math.round(15_000 * Math.pow(1.5, Math.min(consecutiveFailures, 4))))
+          : Math.min(20_000, Math.round(1_200 * Math.pow(1.7, consecutiveFailures)))
+        consecutiveFailures++
+        const retryAfterMs = streamError instanceof GrokConnectError ? streamError.retryAfterMs : undefined
+        const backoffMs = retryAfterMs ? Math.min(60_000, Math.max(baseMs, retryAfterMs)) : baseMs
         await delay(backoffMs, undefined, { signal: ac.signal }).catch(() => undefined)
       } else {
         consecutiveFailures = 0
@@ -475,7 +534,23 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
   }
 
+  private emitClearedEntries(cursor: AgentCursorState): void {
+    const { agentId, sessionId } = cursor
+    if (!cursor.seeded || !this.isRouted(agentId, sessionId)) return
+    const messageIds = cursor.revisions.liveIds().flatMap((id) => [`grok_${id}`, id])
+    if (messageIds.length > 0) {
+      this.emit({
+        type: 'message_deleted',
+        accountId: this.accountId,
+        agentId,
+        sessionId: sessionId || undefined,
+        messageIds
+      })
+    }
+  }
+
   private resetCursor(cursor: AgentCursorState, generation: number): void {
+    this.emitClearedEntries(cursor)
     cursor.generation = generation
     cursor.afterUpdatedSeq = '0'
     cursor.backfillMinSeq = undefined
@@ -622,7 +697,24 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const kind = str(rosterChanged['kind'] ?? 'UPDATED')
       const agentId = str(rosterChanged['agentId'] ?? rosterChanged['agent_id'])
       const agent = asObj(rosterChanged['agent']) ?? undefined
-      if (agentId && !kind.includes('DELETED')) this.cursor(agentId, '')
+      if (agentId) {
+        let targetsChanged = false
+        if (kind.includes('DELETED')) {
+          for (const [key, cur] of this.cursors) {
+            if (cur.agentId !== agentId) continue
+            this.cursors.delete(key)
+            this.recentTools.delete(key)
+            targetsChanged = true
+          }
+          for (const [id, approval] of this.approvals) {
+            if (approval.agentId === agentId) this.approvals.delete(id)
+          }
+        } else if (!this.cursors.has(grokSessionKey(agentId, ''))) {
+          this.cursor(agentId, '')
+          targetsChanged = true
+        }
+        if (targetsChanged && this.loopPromise && !this.stopped) this.triggerReconnect()
+      }
       this.emit({
         type: 'roster_changed',
         accountId: this.accountId,
@@ -664,9 +756,15 @@ class AccountWatchController implements GrokAccountWatchHandle {
     if (cleared) {
       const agentId = str(cleared['agentId'] ?? cleared['agent_id'])
       const sessionId = str(cleared['sessionId'] ?? cleared['session_id'])
-      const newGen = Number(cleared['newGeneration'] ?? cleared['new_generation'] ?? 0)
+      const newGen = Number(cleared['newGeneration'] ?? cleared['new_generation'] ?? cleared['generation'] ?? 0)
       const cur = this.cursors.get(grokSessionKey(agentId, sessionId))
-      if (cur && newGen > cur.generation && Number.isSafeInteger(newGen)) this.resetCursor(cur, newGen)
+      if (cur && Number.isSafeInteger(newGen) && newGen > cur.generation) {
+        this.resetCursor(cur, newGen)
+      } else if (cur && (!Number.isSafeInteger(newGen) || newGen <= 0)) {
+        this.emitClearedEntries(cur)
+        cur.seeded = false
+        this.triggerReconnect()
+      }
       return
     }
 
@@ -678,14 +776,39 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const cur = this.cursors.get(grokSessionKey(agentId, sessionId))
       if (cur) {
         const floor = cur.afterUpdatedSeq
-        if (cur.lastBackfilled === floor) {
-          cur.backfillMinSeq = floor
-          throw new Error('Grok transcript cursor is still expired after backfill')
-        }
+        const hint = grokCursorRecoveryHint(tooOld)
+        const repeated = cur.lastBackfilled === floor
         cur.lastBackfilled = floor
         cur.backfillMinSeq = floor
-        cur.afterUpdatedSeq = '0'
+        cur.afterUpdatedSeq = maxSeqStr(floor, hint)
+        if (repeated) {
+          throw new GrokConnectError(0, 'Grok transcript cursor is still expired after backfill', 'cursor_too_old')
+        }
         this.triggerReconnect()
+      }
+      return
+    }
+
+    // 12. `access_denied` (`GrokBotTranscriptAccessDenied`) -> drop revoked cursors or refresh auth
+    const accessDenied = asObj(frame['access_denied'] ?? frame['accessDenied'])
+    if (accessDenied) {
+      const agentId = str(accessDenied['agentId'] ?? accessDenied['agent_id'])
+      const sessionId = str(accessDenied['sessionId'] ?? accessDenied['session_id'])
+      if (agentId) {
+        let removed = false
+        for (const [key, cur] of this.cursors) {
+          if (cur.agentId !== agentId || (sessionId && cur.sessionId !== sessionId)) continue
+          this.cursors.delete(key)
+          this.recentTools.delete(key)
+          removed = true
+        }
+        if (removed && !this.stopped) this.triggerReconnect()
+      } else {
+        throw new GrokConnectError(
+          401,
+          str(accessDenied['reason'] ?? accessDenied['message']) || 'Watch access denied',
+          'unauthenticated'
+        )
       }
     }
   }
@@ -701,6 +824,7 @@ export function ensureGrokAccountWatch(opts: {
   conversationMap?: Record<string, string | string[]>
   targets?: GrokWatchTarget[]
   createClient: () => Promise<GrokConnectClient>
+  refreshAuth?: (rejectedAccessToken?: string) => Promise<unknown>
   emit: (event: GrokMainEvent) => void
 }): GrokAccountWatchHandle {
   let ctrl = watches.get(opts.accountId)
@@ -708,6 +832,7 @@ export function ensureGrokAccountWatch(opts: {
     ctrl = new AccountWatchController({
       accountId: opts.accountId,
       createClient: opts.createClient,
+      refreshAuth: opts.refreshAuth,
       emit: opts.emit
     })
     watches.set(opts.accountId, ctrl)

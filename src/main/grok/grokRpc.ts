@@ -23,7 +23,7 @@ import {
 } from './grokSandAuth'
 import { asObj, str, type ParsedGrokTranscriptEntry } from './grokTranscriptDecoder'
 import {
-  compareGrokEntries, GrokEntryRevisions, grokRows, grokSeq, hydrateGrokEntry,
+  compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokRows, grokSeq, hydrateGrokEntry,
   isGrokSendAnchor, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
 import {
@@ -352,10 +352,12 @@ export async function watchUntilReply(
     let failures = 0
     let gapFloor: bigint | undefined
     let lastBackfilled: bigint | undefined
+    let streamError: unknown
     scheduleHistoryRead()
     while (!signal.aborted && !turnFailed) {
       assertCurrent()
       let reconnect = false
+      streamError = undefined
       try {
         if (gapFloor !== undefined) {
           const result = await readGrokTranscriptGap(client, { agentId, sessionId }, { floor: gapFloor, signal })
@@ -406,12 +408,13 @@ export async function watchUntilReply(
             }
             const expired = asObj(frame['cursor_too_old'] ?? frame['cursorTooOld'])
             if (expired && matchesScope(expired)) {
+              const hint = grokSeq(grokCursorRecoveryHint(expired))
               gapFloor = cursor
               if (lastBackfilled !== cursor) {
                 lastBackfilled = cursor
-                cursor = 0n
                 reconnect = true
               }
+              if (hint > cursor) cursor = hint
               endStream = true
               return
             }
@@ -431,10 +434,13 @@ export async function watchUntilReply(
         if (signal.aborted) break
         assertCurrent()
         if (error instanceof GrokConnectError && (error.status === 401 || error.status === 403)) throw error
+        streamError = error
       }
       if (signal.aborted || turnFailed) break
       if (!reconnect) {
-        const ms = Math.min(20_000, Math.round(1_200 * Math.pow(1.7, failures++)))
+        const baseMs = Math.min(20_000, Math.round(1_200 * Math.pow(1.7, failures++)))
+        const retryAfterMs = streamError instanceof GrokConnectError ? streamError.retryAfterMs : undefined
+        const ms = retryAfterMs ? Math.min(60_000, Math.max(baseMs, retryAfterMs)) : baseMs
         await delay(ms, undefined, { signal }).catch(() => undefined)
       }
     }
@@ -590,11 +596,17 @@ async function runGrokRpcOnce(
         conversationMap: request.conversationMap,
         targets: request.targets,
         createClient: () => clientForGrokAccount(request.accountId, request.timeZone),
+        refreshAuth: (rejectedAccessToken) => forceRefreshSandAccessToken(request.accountId, undefined, rejectedAccessToken),
         emit: broadcastGrokEvent
       })
+      const target = request.targets?.[0]
       return {
         ok: true,
-        data: { watching: true, approvals: handle.listApprovals() }
+        data: {
+          watching: true,
+          approvals: handle.listApprovals(),
+          ...(target ? { watermark: handle.getWatermark(target.agentId, target.sessionId) } : {})
+        }
       }
     }
 
@@ -628,6 +640,7 @@ async function runGrokRpcOnce(
             accountId: request.accountId,
             agentIds: ids,
             createClient: () => clientForGrokAccount(request.accountId, request.timeZone),
+            refreshAuth: (rejectedAccessToken) => forceRefreshSandAccessToken(request.accountId, undefined, rejectedAccessToken),
             emit: broadcastGrokEvent
           })
         }
@@ -750,6 +763,7 @@ async function runGrokRpcOnce(
           accountId: request.accountId,
           targets: [{ agentId: request.agentId, sessionId }],
           createClient: () => clientForGrokAccount(request.accountId, request.timeZone),
+          refreshAuth: (rejectedAccessToken) => forceRefreshSandAccessToken(request.accountId, undefined, rejectedAccessToken),
           emit: broadcastGrokEvent
         })
         const parsedList = transcriptEntries(rawPage, request.agentId, sessionId).sort(compareGrokEntries)

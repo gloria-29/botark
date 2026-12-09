@@ -6,6 +6,21 @@ const { sessionFetch } = vi.hoisted(() => ({ sessionFetch: vi.fn<typeof fetch>()
 vi.mock('electron', () => ({ session: { fromPartition: () => ({ fetch: sessionFetch }) } }))
 vi.mock('../webContentsViewManager', () => ({ partitionForAccount: (id: string) => id }))
 vi.mock('../muse/accountProxy', () => ({ applyProxyToPartition: vi.fn() }))
+vi.mock('node:timers/promises', () => ({
+  setTimeout: (ms: number, value?: unknown, opts?: { signal?: AbortSignal }) =>
+    new Promise((resolve, reject) => {
+      if (opts?.signal?.aborted) return reject(opts.signal.reason)
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(opts?.signal?.reason)
+      }
+      const timer = setTimeout(() => {
+        opts?.signal?.removeEventListener('abort', onAbort)
+        resolve(value)
+      }, ms)
+      opts?.signal?.addEventListener('abort', onAbort, { once: true })
+    })
+}))
 
 afterEach(() => sessionFetch.mockReset())
 
@@ -135,4 +150,71 @@ it('does not invalidate project history for narration-only frames', () => {
   expect(state.applyFrame(JSON.stringify({ type: 'patches', data: [{ op: 'active_activity_set', value: 'Working' }] }))).toBe(true)
   expect(state.historyRevision).toBe(before)
   expect(state.activeActivity).toBe('Working')
+})
+
+it('advances the fallback poll cursor even when a poll response has no frames array', async () => {
+  vi.useFakeTimers()
+  try {
+    const sse = openStream()
+    sessionFetch.mockResolvedValueOnce(sse.response)
+      .mockResolvedValueOnce(Response.json({ cursor: 'c1', floor: 'f1' }))
+      .mockResolvedValueOnce(Response.json({
+        cursor: 'c2',
+        floor: 'f1',
+        frames: [patch('target', { content: 'incremental done', jobStatus: 'completed' })]
+      }))
+
+    const watched = watchHarkConversationSync('account', 'project', {
+      responseMessageId: 'target', idleTimeoutMs: 15
+    })
+    await vi.advanceTimersByTimeAsync(1_300)
+    await expect(watched).resolves.toMatchObject({ outcome: 'completed', reply: { id: 'target', content: 'incremental done' } })
+
+    const pollUrls = sessionFetch.mock.calls
+      .map(([url]) => new URL(String(url)))
+      .filter((url) => url.pathname === '/api/sync/poll')
+    expect(pollUrls).toHaveLength(2)
+    expect(pollUrls[0]!.searchParams.get('first')).toBe('1')
+    expect(pollUrls[1]!.searchParams.get('first')).toBeNull()
+    expect(pollUrls[1]!.searchParams.get('cursor')).toBe('c1')
+    expect(pollUrls[1]!.searchParams.get('floor')).toBe('f1')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('backs off on transient poll failures and stops immediately on 401 instead of polling until timeout', async () => {
+  vi.useFakeTimers()
+  try {
+    sessionFetch.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+    await expect(watchHarkConversationSync('account', 'project', {
+      responseMessageId: 'target', timeoutMs: 60_000
+    })).rejects.toMatchObject({ name: 'HarkApiError', status: 401 })
+    expect(sessionFetch).toHaveBeenCalledOnce()
+
+    sessionFetch.mockReset()
+    const controller = new AbortController()
+    sessionFetch.mockImplementation(async () => new Response(null, { status: 503 }))
+    const watched = watchHarkConversationSync('account', 'project', {
+      responseMessageId: 'target', timeoutMs: 60_000, signal: controller.signal
+    })
+    const pollCalls = () => sessionFetch.mock.calls.filter(([url]) => String(url).includes('/api/sync/poll')).length
+    // Each pollHarkConversation GET retries 503 twice inside harkFetch (350ms + 700ms = 1.05s).
+    await vi.advanceTimersByTimeAsync(1_100)
+    expect(pollCalls()).toBe(3)
+    // Round 2 waits 1.2s after round 1 finished (starts at ~2.25s, finishes at ~3.3s).
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(pollCalls()).toBe(3)
+    await vi.advanceTimersByTimeAsync(1_250)
+    expect(pollCalls()).toBe(6)
+    // Round 3 backs off to 2.4s: still waiting at +1.5s, fires by +2.5s.
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(pollCalls()).toBe(6)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(pollCalls()).toBeGreaterThan(6)
+    controller.abort()
+    await expect(watched).resolves.toMatchObject({ outcome: 'cancelled' })
+  } finally {
+    vi.useRealTimers()
+  }
 })

@@ -135,7 +135,20 @@ export function startAdapterBridge(): () => void {
         }
         if (event.type === "roster_changed") {
           if (store.accounts[event.accountId]) {
-            void store.syncGrokAccountBots(event.accountId).catch(() => undefined)
+            const grok = adapterRegistry.get("grok") as {
+              applyRosterChanged?: (
+                accountId: string,
+                delta: { kind: string; agentId: string; agent?: Record<string, unknown> }
+              ) => Promise<unknown>
+            } | undefined
+            void Promise.resolve(grok?.applyRosterChanged?.(event.accountId, event))
+              .then(() => {
+                if (useBotStore.getState().accounts[event.accountId]) {
+                  return store.syncGrokAccountBots(event.accountId)
+                }
+                return undefined
+              })
+              .catch(() => undefined)
           }
           return
         }

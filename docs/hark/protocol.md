@@ -151,17 +151,16 @@ Session 名大概率同前缀（如 `__Secure-hark.session_token`）或 better-a
 
 未登录：`GET /api/profile` 等 → `{"error":"unauthorized"}`；`POST /api/messages/send` 无 body/未登录 → 401 或 405。
 
-### 3.3 发消息 / 「流式」——当前判断
+### 3.3 发消息 / 实时同步（Hark 0.1.21 主壳 chunk 已证实）
 
-1. **发送**：`POST /api/messages/send?cid=...`，JSON in / **JSON out**（`i.json()`），不是 EventSource。
-2. **进度/回复同步** 更可能是：
-   - 轮询 `GET /conversations/main` 与/或 `GET /conversations/status`
-   - 桌面/Web push：`message_received` / `question` / `user_input_required` / `task_completed`（见 `BKCN1_1W.js`）
-   - Handoff 长任务异步完成后推送，再 refetch
-3. Sentry 里对 `text/event-stream` / `ndjson` 的 instrumentation **不能**当作已证实的 chat SSE。
-4. LiveKit 字符串仅出现在 i18n「LiveKit recording」——语音链路另案；**文本 chat 不要假设 wss**。
-
-**登录后第一优先补强**：Chrome netlog / CDP 录一次「发 hi → 看回复」，确认 send 响应字段与是否有 SSE/WS。
+1. **发送**：`POST /api/messages/send?cid=<conversationId>`，JSON in / JSON out；body 含 `{ timezone, conversationId, message, idempotencyKey, responseMessageId, attachments? }`（见 `DD3Rh-3z.js`）。服务端在流式更新中使用 `responseMessageId` 作为本轮回复的消息 ID。
+2. **实时流（首选）**：`GET /api/sync/conversation?conversationId=...&manager=...&dial=initial&v=2&mode=in_tab&ids=1&beat=5`（`Accept: text/event-stream`）。
+   - SSE 每帧 `data:` 为 JSON 字符串：`{ type: "snapshot", shape?, data }` 或 `{ type: "patches", data: [...] }`（`entry_add` / `message_add` / `message_update` / `tool_add` / `tool_update` / `panel_add` / `panel_update` / `narration_update` / `active_activity_set` 等，见 `worker-Ce4znvdx.js`）。
+   - `event: ping` 心跳不计为业务帧；15 秒无业务帧则主动断开 SSE 并回退轮询。
+3. **增量轮询（回退）**：`GET /api/sync/poll?conversationId=...&manager=...&v=2&mode=in_tab&dial=initial&first=1`。
+   - 首次响应返回 `{ frames, cursor, floor }`；之后**即使某次响应没有 `frames` 或为空数组，也必须去掉 `first=1` 并携带最新的 `cursor` / `floor`**，否则每次都会退化为全量 snapshot 拉取。
+   - 瞬时错误（429/5xx/网络）指数退避；401 说明会话已过期，应立即停止轮询并提示重新登录。
+4. LiveKit 字符串仅出现在 i18n「LiveKit recording」——语音链路另案；**文本 chat 走 HTTPS SSE + 增量轮询，不使用 wss**。
 
 ### 3.4 消息/会话 schema 碎片（Zod，未 live）
 

@@ -356,7 +356,12 @@ export class HarkAdapter implements PlatformAdapter {
         throw error
       }
       if (accepted) {
-        this.setStatus(message.accountId, 'online')
+        const unauthenticated = error instanceof AdapterError && error.code === 'not-connected'
+        this.setStatus(
+          message.accountId,
+          unauthenticated ? 'offline' : 'online',
+          unauthenticated ? 'Hark 会话已过期，请重新登录' : undefined
+        )
         if (message.signal?.aborted) {
           const cancelled = new AdapterError('no-reply', 'Hark 回复已取消')
           cancelled.name = 'AbortError'
