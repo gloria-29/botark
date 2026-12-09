@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events'
 import type { ClientRequest, IncomingMessage } from 'node:http'
 import { TextDecoder } from 'node:util'
 import WebSocket from 'ws'
+import { LineSplitter } from '../lineSplitter'
 import { MuseControlPlane, MuseControlPlaneError, type FetchFn, type GatewayCreds } from './controlPlane'
 import { abortable } from './lifecycle'
 import { MUSE_METHODS } from './methods'
@@ -61,13 +62,15 @@ interface UnaryResponse {
   truncated: boolean
 }
 
+const MAX_NDJSON_LINE_CHARS = 64 * 1024 * 1024
+
 interface PendingStream {
   service: ServiceName
   responseHeaders?: Array<[string, string]>
   subscription: boolean
   status?: number
   chunks: Uint8Array[]
-  lineBuf: string
+  lines: LineSplitter
   decoder: TextDecoder
   ackSeen: boolean
   resolveUnary?: (v: UnaryResponse) => void
@@ -531,13 +534,14 @@ export class MuseNativeGateway extends EventEmitter {
       return
     }
     if (st.status === undefined || st.status < 200 || st.status >= 300) return
-    st.lineBuf += st.decoder.decode(data, { stream: true })
-    let idx: number
-    while ((idx = st.lineBuf.indexOf('\n')) >= 0) {
-      const line = st.lineBuf.slice(0, idx).trim()
-      st.lineBuf = st.lineBuf.slice(idx + 1)
-      if (line) this.dispatchLine(st, line)
-      if (this.streams.get(id) !== st) return
+    try {
+      for (const raw of st.lines.lines(st.decoder.decode(data, { stream: true }))) {
+        const line = raw.trim()
+        if (line) this.dispatchLine(st, line)
+        if (this.streams.get(id) !== st) return
+      }
+    } catch (error) {
+      this.cancelStream(id, st, error)
     }
   }
 
@@ -566,8 +570,7 @@ export class MuseNativeGateway extends EventEmitter {
       if (!err && (st.status === undefined || st.status < 200 || st.status >= 300)) {
         err = new MuseGatewayError(`HTTP ${st.status ?? 'status missing'}`, 'http', st.status)
       }
-      const tail = (st.lineBuf + st.decoder.decode()).trim()
-      st.lineBuf = ''
+      const tail = (st.lines.flush() + st.decoder.decode()).trim()
       if (tail && !err) this.dispatchLine(st, tail)
       st.onDone?.(err)
       return
@@ -672,7 +675,7 @@ export class MuseNativeGateway extends EventEmitter {
       signal?.throwIfAborted()
       const id = this.send(req.service, req.verb, req.path, req.body, headers)
       const st: PendingStream = {
-        service: req.service, subscription: false, chunks: [], lineBuf: '', decoder: new TextDecoder(),
+        service: req.service, subscription: false, chunks: [], lines: new LineSplitter(MAX_NDJSON_LINE_CHARS), decoder: new TextDecoder(),
         ackSeen: false, resolveUnary: resolve, rejectUnary: reject, maxResponseBytes
       }
       this.streams.set(id, st)
@@ -851,7 +854,7 @@ export class MuseNativeGateway extends EventEmitter {
       service: req.service,
       subscription: true,
       chunks: [],
-      lineBuf: '',
+      lines: new LineSplitter(MAX_NDJSON_LINE_CHARS),
       decoder: new TextDecoder(),
       ackSeen: false,
       onAck: (value) => {

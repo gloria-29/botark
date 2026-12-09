@@ -22,6 +22,7 @@ import type {
 } from '@shared/ipc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { proxyFetch, proxyWsAgent } from '../proxyTransport'
+import { SseParser } from '../sseParser'
 import {
   deviceIdForPublicKey,
   generateX25519KeyPair,
@@ -524,35 +525,20 @@ export function startDsBotChannelFeed(accountId: string): void {
       if (!res.ok || !res.body) return
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
-      let buffer = ''
-      let currentEvent = 'message'
-      let dataLines: string[] = []
+      const parser = new SseParser()
 
       while (!controller.signal.aborted) {
         const { value, done } = await reader.read()
         if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split(/\r?\n/)
-        buffer = lines.pop() ?? ''
-        for (const line of lines) {
-          if (line === '') {
-            if (dataLines.length > 0) {
-              const raw = dataLines.join('\n')
-              let parsed: unknown = raw
-              try {
-                parsed = JSON.parse(raw)
-              } catch {
-                /* keep raw */
-              }
-              handleNativeFeedEvent(accountId, { event: currentEvent, data: parsed })
-            }
-            currentEvent = 'message'
-            dataLines = []
-          } else if (line.startsWith('event:')) {
-            currentEvent = line.slice(6).trim()
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trimStart())
+        for (const frame of parser.frames(decoder.decode(value, { stream: true }))) {
+          if (!frame.data) continue
+          let parsed: unknown = frame.data
+          try {
+            parsed = JSON.parse(frame.data)
+          } catch {
+            /* keep raw */
           }
+          handleNativeFeedEvent(accountId, { event: frame.event, data: parsed })
         }
       }
     } catch {

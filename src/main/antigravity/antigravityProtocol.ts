@@ -1022,6 +1022,9 @@ export type StreamBodyEvent =
   | { kind: 'message'; payload: unknown }
   | { kind: 'status'; code: number; message: string }
 
+const JSPB_STRING_TOKENS = /["\\]/g
+const JSPB_STRUCTURAL_TOKENS = /["[\]{}]/g
+
 /**
  * Incremental parser for Google `application/json+protobuf` StreamBody responses:
  *   `[[ msg1, msg2, ... ], [ statusCode, statusMsg, ... ]]`
@@ -1038,89 +1041,144 @@ export class JspbStreamBodyParser {
 
   constructor(private readonly maxFrameChars = 8 * 1024 * 1024) {}
 
+  /**
+   * Scans for JSON structural tokens (`"`, `\`, brackets) with native `exec`
+   * and appends whole slices to the frame buffer, rather than iterating and
+   * concatenating one code point at a time across multi-megabyte frames.
+   */
   push(chunk: string): StreamBodyEvent[] {
     const events: StreamBodyEvent[] = []
-    for (const ch of chunk) {
+    let i = 0
+    let segmentStart = 0
+    while (i < chunk.length) {
       if (!this.frameKind) {
-        if (/\s/.test(ch)) continue
-        if (this.wrapper === 'before' && ch === '[') {
-          this.wrapper = 'messages'
-          this.brackets.push(']')
+        const ch = chunk[i]!
+        if (/\s/.test(ch)) {
+          i++
           continue
         }
-        if (this.wrapper === 'messages') {
-          if (this.brackets.length === 1 && ch === '[') {
-            this.brackets.push(']')
-            continue
-          }
-          if (this.brackets.length === 2) {
-            if (ch === ',') continue
-            if (ch === ']') {
-              this.brackets.pop()
-              this.wrapper = 'separator'
-              continue
-            }
-            if (ch === '[' || ch === '{') {
-              this.frameKind = 'message'
-              this.frame = ch
-              this.brackets.push(ch === '[' ? ']' : '}')
-              continue
-            }
-          }
-        }
-        if (this.wrapper === 'separator' && ch === ',') {
-          this.wrapper = 'status'
-          continue
-        }
-        if (this.wrapper === 'status' && ch === '[') {
-          this.frameKind = 'status'
-          this.frame = ch
-          this.brackets.push(']')
-          continue
-        }
-        if ((this.wrapper === 'end' || this.wrapper === 'separator') && ch === ']') {
-          this.brackets.pop()
-          this.wrapper = 'done'
-          continue
-        }
-        throw new Error('Invalid Antigravity stream wrapper')
-      }
-
-      if (this.frame.length + ch.length > this.maxFrameChars) {
-        throw new Error('Antigravity stream frame exceeds its size limit')
-      }
-      this.frame += ch
-      if (this.inString) {
-        if (this.escaped) this.escaped = false
-        else if (ch === '\\') this.escaped = true
-        else if (ch === '"') this.inString = false
+        this.consumeWrapperChar(ch)
+        i++
+        segmentStart = i
         continue
       }
-      if (ch === '"') this.inString = true
-      else if (ch === '[' || ch === '{') this.brackets.push(ch === '[' ? ']' : '}')
-      else if (ch === ']' || ch === '}') {
-        if (this.brackets.pop() !== ch) throw new Error('Unbalanced Antigravity stream frame')
-        const frameDepth = this.frameKind === 'message' ? 2 : 1
-        if (this.brackets.length !== frameDepth) continue
-
-        const payload = JSON.parse(this.frame)
-        if (this.frameKind === 'message') {
-          events.push({ kind: 'message', payload })
-        } else {
-          const [code = 0, message = ''] = payload as unknown[]
-          if (typeof code !== 'number') throw new Error('Invalid Antigravity stream status')
-          events.push({ kind: 'status', code, message: typeof message === 'string' ? message : '' })
-          this.wrapper = 'end'
-        }
-        this.frameKind = undefined
-        this.frame = ''
+      if (this.escaped) {
+        // Previous chunk ended on a trailing backslash inside a string; the
+        // first char of this chunk is escaped and stays inside the slice.
+        this.escaped = false
+        i++
+        continue
       }
+      const pattern = this.inString ? JSPB_STRING_TOKENS : JSPB_STRUCTURAL_TOKENS
+      pattern.lastIndex = i
+      const match = pattern.exec(chunk)
+      const end = match ? match.index : chunk.length
+      if (this.inString && match?.[0] === '\\' && end + 1 >= chunk.length) {
+        this.appendFrameSlice(chunk.slice(segmentStart))
+        this.escaped = true
+        return events
+      }
+      this.appendFrameSlice(chunk.slice(segmentStart, end))
+      segmentStart = end
+      if (!match) break
+      const token = match[0]
+      if (this.inString) {
+        if (token === '\\') i = end + 2
+        else {
+          this.inString = false
+          i = end + 1
+        }
+        continue
+      }
+      this.appendFrameSlice(token)
+      i = end + 1
+      segmentStart = i
+      if (token === '"') {
+        this.inString = true
+        continue
+      }
+      if (token === '[' || token === '{') {
+        this.brackets.push(token === '[' ? ']' : '}')
+        continue
+      }
+      if (this.brackets.pop() !== token) throw new Error('Unbalanced Antigravity stream frame')
+      const frameDepth = this.frameKind === 'message' ? 2 : 1
+      if (this.brackets.length === frameDepth) this.emitFrame(events)
+    }
+    if (segmentStart < chunk.length && this.frameKind) {
+      this.appendFrameSlice(chunk.slice(segmentStart))
     }
     return events
   }
 
+  private consumeWrapperChar(ch: string): void {
+    if (this.wrapper === 'before' && ch === '[') {
+      this.wrapper = 'messages'
+      this.brackets.push(']')
+      return
+    }
+    if (this.wrapper === 'messages') {
+      if (this.brackets.length === 1 && ch === '[') {
+        this.brackets.push(']')
+        return
+      }
+      if (this.brackets.length === 2) {
+        if (ch === ',') return
+        if (ch === ']') {
+          this.brackets.pop()
+          this.wrapper = 'separator'
+          return
+        }
+        if (ch === '[' || ch === '{') {
+          this.frameKind = 'message'
+          this.frame = ch
+          this.brackets.push(ch === '[' ? ']' : '}')
+          return
+        }
+      }
+    }
+    if (this.wrapper === 'separator' && ch === ',') {
+      this.wrapper = 'status'
+      return
+    }
+    if (this.wrapper === 'status' && ch === '[') {
+      this.frameKind = 'status'
+      this.frame = ch
+      this.brackets.push(']')
+      return
+    }
+    if ((this.wrapper === 'end' || this.wrapper === 'separator') && ch === ']') {
+      this.brackets.pop()
+      this.wrapper = 'done'
+      return
+    }
+    throw new Error('Invalid Antigravity stream wrapper')
+  }
+
+  private appendFrameSlice(slice: string): void {
+    if (!slice) return
+    if (this.frame.length + slice.length > this.maxFrameChars) {
+      throw new Error('Antigravity stream frame exceeds its size limit')
+    }
+    this.frame += slice
+  }
+
+  private emitFrame(events: StreamBodyEvent[]): void {
+    const payload = JSON.parse(this.frame)
+    if (this.frameKind === 'message') {
+      events.push({ kind: 'message', payload })
+    } else {
+      const [code = 0, message = ''] = payload as unknown[]
+      if (typeof code !== 'number') throw new Error('Invalid Antigravity stream status')
+      events.push({ kind: 'status', code, message: typeof message === 'string' ? message : '' })
+      this.wrapper = 'end'
+    }
+    this.frameKind = undefined
+    this.frame = ''
+  }
+
   finish(): void {
-    if (this.wrapper !== 'done' || this.brackets.length || this.frameKind || this.inString) {
+    if (this.wrapper !== 'done' || this.brackets.length || this.frameKind || this.inString || this.escaped) {
       throw new Error('Truncated Antigravity stream response')
     }
   }

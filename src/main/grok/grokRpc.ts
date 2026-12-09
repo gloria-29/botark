@@ -827,25 +827,46 @@ async function runGrokRpcOnce(
           emit: broadcastGrokEvent
         })
         const parsedList = transcriptEntries(rawPage, request.agentId, sessionId).sort(compareGrokEntries)
+        if (!request.beforeSeq) watchHandle.seedSessionPage(request.agentId, sessionId, rawPage, parsedList)
+
+        // Hydrate omitted bodies with bounded concurrency and resolve all media
+        // paths in a single batched RPC instead of one round-trip per entry.
+        const items: ParsedGrokTranscriptEntry[] = new Array(parsedList.length)
+        for (let offset = 0; offset < parsedList.length; offset += 6) {
+          await Promise.all(parsedList.slice(offset, offset + 6).map(async (rawItem, idx) => {
+            items[offset + idx] = await hydrateGrokEntry(client, request.agentId, sessionId, rawItem, signal)
+          }))
+          assertCurrent()
+        }
+        const mediaSpans: Array<{ index: number; start: number; length: number }> = []
+        const allMedia: MuseMediaPartView[] = []
+        for (let i = 0; i < items.length; i++) {
+          const media = items[i]!.role === 'assistant' ? items[i]!.media : undefined
+          if (media?.length) {
+            mediaSpans.push({ index: i, start: allMedia.length, length: media.length })
+            allMedia.push(...media)
+          }
+        }
+        const resolvedMediaByIndex = new Map<number, MuseMediaPartView[]>()
+        if (allMedia.length) {
+          const resolved = await watchHandle.resolveMediaUrls(client, request.agentId, sessionId, allMedia, signal) ?? []
+          assertCurrent()
+          for (const span of mediaSpans) {
+            resolvedMediaByIndex.set(span.index, resolved.slice(span.start, span.start + span.length))
+          }
+        }
 
         const hydrated: Array<Record<string, unknown>> = []
         let pendingTools: MuseToolCallView[] = []
-        for (const rawItem of parsedList) {
+        for (let i = 0; i < items.length; i++) {
           assertCurrent()
-          const item = await hydrateGrokEntry(client, request.agentId, sessionId, rawItem, signal)
+          const item = items[i]!
           if (item.role === 'tool' && item.toolCall) {
             pendingTools.push(item.toolCall)
             continue
           }
           if (item.role !== 'user' && item.role !== 'assistant') continue
-          const media = await watchHandle.resolveMediaUrls(
-            client,
-            request.agentId,
-            sessionId,
-            item.media,
-            signal
-          )
-          assertCurrent()
+          const media = resolvedMediaByIndex.get(i)
           hydrated.push({
             id: item.role === 'assistant' ? `grok_${item.entryId}` : item.entryId,
             clientNonce: item.clientNonce,

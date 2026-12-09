@@ -70,6 +70,7 @@ export interface GrokAccountWatchHandle {
     listener: (frame: Record<string, unknown>) => void,
     onConnectionChange?: (connected: boolean) => void
   ) => (() => void) | undefined
+  seedSessionPage: (agentId: string, sessionId: string, page: Record<string, unknown>, entries: ParsedGrokTranscriptEntry[]) => void
   updateTargets: (
     agentIds?: string[],
     conversationMap?: Record<string, string | string[]>,
@@ -245,6 +246,25 @@ class AccountWatchController implements GrokAccountWatchHandle {
       if (!grokFrameMatchesScope(frame, subscriber.agentId, subscriber.sessionId)) continue
       try { subscriber.listener(frame) } catch { /* subscriber owns its errors */ }
     }
+  }
+
+  /** Seed a newly watched session from a latest-page ListGrokBotTranscriptEntries response we already hold. */
+  seedSessionPage(agentId: string, sessionId: string, page: Record<string, unknown>, entries: ParsedGrokTranscriptEntry[]): void {
+    if (this.stopped) return
+    const cursor = this.cursors.get(grokSessionKey(agentId, sessionId))
+    if (!cursor || cursor.seeded) return
+    const gen = Number(page['generation'])
+    if (Number.isSafeInteger(gen) && gen >= 0) cursor.generation = gen
+    for (const entry of entries) {
+      const revision = cursor.revisions.check(entry)
+      if (revision) cursor.revisions.remember(entry.entryId, revision)
+      cursor.afterUpdatedSeq = maxSeqStr(cursor.afterUpdatedSeq, entry.updatedSeq)
+      if (entry.settledApprovalKey) this.removeApproval(entry.settledApprovalKey)
+      if (entry.approval) this.approvals.set(entry.approval.id, entry.approval)
+    }
+    const watermark = str(page['currentUpdatedSeq'] ?? page['current_updated_seq'] ?? page['updatedSeq'] ?? page['updated_seq'])
+    cursor.afterUpdatedSeq = maxSeqStr(cursor.afterUpdatedSeq, watermark)
+    cursor.seeded = true
   }
 
   updateTargets(

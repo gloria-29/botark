@@ -838,6 +838,29 @@ describe('grokWatchManager', () => {
     expect(watch.getWatermark('a', 'unseeded-session')).toBeUndefined()
   })
 
+  it('seeds a watched session from an already-fetched page without a duplicate ListGrokBotTranscriptEntries RPC', async () => {
+    const listTranscriptEntries = vi.fn(async () => ({ generation: 1, current_updated_seq: '99', entries: [] }))
+    const watchTranscripts = vi.fn(async function* (req: { cursors: Array<{ after_updated_seq: string; generation: number }> }, signal?: AbortSignal) {
+      cursorsSeen.push(req.cursors)
+      await untilAborted(signal)
+    })
+    const cursorsSeen: Array<Array<{ after_updated_seq: string; generation: number }>> = []
+    const watch = ensureGrokAccountWatch({
+      accountId,
+      targets: [{ agentId: 'a', sessionId: 's1' }],
+      emit: vi.fn(),
+      createClient: async () => ({ listTranscriptEntries, watchTranscripts }) as unknown as GrokConnectClient
+    })
+    watch.seedSessionPage('a', 's1', { generation: 3, currentUpdatedSeq: '120' }, [
+      { entryId: 'e1', seq: '10', updatedSeq: '118', role: 'assistant', kind: 'send-message', text: 'seeded', createdAtMs: 1, hasTimestamp: true, isStreaming: false }
+    ])
+
+    await vi.waitFor(() => expect(cursorsSeen.length).toBeGreaterThan(0))
+    expect(listTranscriptEntries).not.toHaveBeenCalled()
+    expect(watch.getWatermark('a', 's1')).toBe('120')
+    expect(cursorsSeen[0]).toEqual([expect.objectContaining({ after_updated_seq: '120', generation: 3 })])
+  })
+
   it('subscribes newly created roster agents and prunes deleted ones without a full roster refetch', async () => {
     const watchTranscripts = vi.fn(async function* (req: { cursors: Array<{ agent_id: string }> }, signal?: AbortSignal) {
       if (req.cursors.length === 1) {

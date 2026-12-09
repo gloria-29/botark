@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import type { GrokConnectClient } from './connectClient'
-import { watchUntilReply } from './grokRpc'
+import { runGrokRpc, watchUntilReply } from './grokRpc'
 import { ensureGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
 
 vi.mock('electron', () => ({
@@ -8,7 +8,69 @@ vi.mock('electron', () => ({
   app: { isReady: () => false }
 }))
 
-afterEach(() => stopGrokAccountWatch('account'))
+vi.mock('./grokSandAuth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./grokSandAuth')>()
+  return {
+    ...actual,
+    getValidGrokCredential: vi.fn(async () => ({ tokens: { accessToken: 'tok' }, machineId: 'mach' })),
+    grokCredentialRevision: vi.fn(() => 1),
+    activeGrokCredentialSignal: vi.fn(() => new AbortController().signal),
+    grokFetcherForAccount: vi.fn(() => fetch)
+  }
+})
+
+vi.mock('./grokMachineId', () => ({
+  getOrCreateGrokMachineId: () => 'mach'
+}))
+
+const clientStub = vi.hoisted(() => ({
+  listTranscriptEntries: vi.fn(),
+  resolveAttachmentReads: vi.fn()
+}))
+
+vi.mock('./connectClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./connectClient')>()
+  return {
+    ...actual,
+    GrokConnectClient: class {
+      listTranscriptEntries = clientStub.listTranscriptEntries
+      resolveAttachmentReads = clientStub.resolveAttachmentReads
+      watchTranscripts = async function* (_req: unknown, signal?: AbortSignal) {
+        await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }))
+      }
+    }
+  }
+})
+
+afterEach(() => {
+  stopGrokAccountWatch('*')
+})
+
+it('batches media resolution across transcript entries into one ResolveGrokBotAttachmentReads call', async () => {
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    entry_id: `e_${i}`,
+    seq: String(i + 1),
+    updated_seq: String(i + 1),
+    kind: 'send-message',
+    role: 'assistant',
+    text: `Reply ${i}`,
+    attachments: [{ path: `grokatt://doc_${i}.pdf`, name: `doc_${i}.pdf` }]
+  }))
+  const resolveAttachmentReads = clientStub.resolveAttachmentReads.mockImplementation(async ({ paths }: { paths: string[] }) => ({
+    reads: paths.map((p) => ({ path: p, url: `https://cdn.example.test/${encodeURIComponent(p)}`, expiresAtMs: Date.now() + 600_000 }))
+  }))
+  const listTranscriptEntries = clientStub.listTranscriptEntries.mockResolvedValue({ entries, generation: 1, currentUpdatedSeq: '8' })
+
+  const res = await runGrokRpc({ accountId: 'acc', op: 'listTranscriptEntries', agentId: 'a', sessionId: 's', limit: 20 })
+  if (!res.ok) throw new Error(`RPC failed: ${res.status} ${res.message}`)
+  expect(res.ok).toBe(true)
+  expect(resolveAttachmentReads).toHaveBeenCalledTimes(1)
+  expect(resolveAttachmentReads.mock.calls[0]![0].paths).toHaveLength(8)
+  expect(listTranscriptEntries).toHaveBeenCalledTimes(1)
+  const hydrated = (res.data as { hydrated: Array<{ media?: Array<{ path: string }> }> }).hydrated
+  expect(hydrated).toHaveLength(8)
+  expect(hydrated[0]?.media?.[0]?.path).toContain('https://cdn.example.test/')
+})
 
 const scope = { accountId: 'account', agentId: 'agent', sessionId: 'session', timeoutMs: 1000 }
 const wireScope = { agent_id: scope.agentId, session_id: scope.sessionId }

@@ -431,6 +431,40 @@ describe('Antigravity session probing', () => {
   })
 })
 
+describe('JspbStreamBodyParser', () => {
+  it('parses identical events at every single-character split boundary, including escaped quotes and trailing backslashes', () => {
+    const msg1 = { text: 'Hello "world" \\ path \\" end', nested: [[1, 2], { a: ']}' }], unicode: '你好 🚀' }
+    const msg2 = [1, 'step', { raw: 'x\\' }]
+    const wire = `  [\n [${JSON.stringify(msg1)},${JSON.stringify(msg2)}] , [0, "OK"] ] `
+    const expected = [
+      { kind: 'message', payload: msg1 },
+      { kind: 'message', payload: msg2 },
+      { kind: 'status', code: 0, message: 'OK' }
+    ]
+    for (let split = 1; split < wire.length; split++) {
+      const parser = new JspbStreamBodyParser()
+      const events = [...parser.push(wire.slice(0, split)), ...parser.push(wire.slice(split))]
+      parser.finish()
+      expect(events).toEqual(expected)
+    }
+  })
+
+  it('rejects truncated, unbalanced, invalid wrapper, and oversized frames', () => {
+    const truncated = new JspbStreamBodyParser()
+    truncated.push('[[{"a":"abc\\')
+    expect(() => truncated.finish()).toThrow('Truncated')
+
+    const unbalanced = new JspbStreamBodyParser()
+    expect(() => unbalanced.push('[[{"a":1]]')).toThrow('Unbalanced')
+
+    const badWrapper = new JspbStreamBodyParser()
+    expect(() => badWrapper.push('{"a":1}')).toThrow('Invalid Antigravity stream wrapper')
+
+    const oversized = new JspbStreamBodyParser(16)
+    expect(() => oversized.push('[[{"a":"' + 'x'.repeat(32) + '"}],[0,""]]')).toThrow('exceeds its size limit')
+  })
+})
+
 describe('Antigravity turn streaming', () => {
   afterEach(() => {
     fetchRpc.mockReset()

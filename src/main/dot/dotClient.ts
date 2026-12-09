@@ -4,6 +4,7 @@ import WebSocket from 'ws'
 import { resolveDotTarget, type DotTarget } from '@shared/dotTarget'
 import type { MuseRichWidgetView, MuseToolCallView } from '@shared/ipc'
 import { asObj } from '@shared/parse'
+import { LineSplitter } from '../lineSplitter'
 import { inferMediaMime } from '../mediaMime'
 import { proxyFetch, proxyWsAgent } from '../proxyTransport'
 import {
@@ -779,27 +780,27 @@ export async function triggerRoomLivePush(accountId: string, roomId: string): Pr
       signal: ac.signal
     })
     if (!res.ok || !res.body) return
-    let buffer = ''
+    const splitter = new LineSplitter(1024 * 1024)
     const decoder = new TextDecoder()
-    const processLines = (lines: string[]) => {
-      for (const line of lines) {
-        try {
-          const event = parseDotSseLine(line)
-          if (event) handleCalpicoEventPayload(accountId, event, target)
-        } catch {
-          /* ignore */
-        }
+    const processLine = (line: string) => {
+      try {
+        const event = parseDotSseLine(line)
+        if (event) handleCalpicoEventPayload(accountId, event, target)
+      } catch {
+        /* ignore */
       }
     }
     for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
       ac.signal.throwIfAborted()
-      buffer += decoder.decode(chunk, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-      if (buffer.length > 1024 * 1024) return
-      processLines(lines)
+      try {
+        for (const line of splitter.lines(decoder.decode(chunk, { stream: true }))) {
+          processLine(line)
+        }
+      } catch {
+        return
+      }
     }
-    if (!ac.signal.aborted) processLines([buffer + decoder.decode()])
+    if (!ac.signal.aborted) processLine(splitter.flush() + decoder.decode())
   } catch {
     /* stream closed or aborted */
   } finally {

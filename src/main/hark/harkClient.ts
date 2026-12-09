@@ -15,6 +15,7 @@ import { harkProjectId } from '@shared/harkProjects'
 import { createMutex } from '@shared/proxyPool'
 import { applyProxyToPartition } from '../muse/accountProxy'
 import { guessMediaMimeFromName, inferMediaMime } from '../mediaMime'
+import { SseParser } from '../sseParser'
 import { partitionForAccount } from '../webContentsViewManager'
 import { HarkWatchRegistry } from './watchRegistry'
 
@@ -1613,9 +1614,7 @@ export async function readHarkStream(
   streamSignal.addEventListener('abort', cancel, { once: true })
   resetIdle()
   const decoder = new TextDecoder()
-  let buffer = ''
-  let eventType = 'message'
-  let lines: string[] = []
+  const parser = new SseParser()
   try {
     streamSignal.throwIfAborted()
     const response = await ses.fetch(url.toString(), { credentials: 'include', signal: streamSignal, headers: harkClientHeaders({
@@ -1633,20 +1632,11 @@ export async function readHarkStream(
       const { done, value } = await reader.read()
       if (done) break
       if (keepAliveOnHeartbeat) resetIdle()
-      buffer += decoder.decode(value, { stream: true })
-      let newline: number
-      while (!streamSignal.aborted && (newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, '')
-        buffer = buffer.slice(newline + 1)
-        if (!line) {
-          if (eventType === 'message' && lines.length) {
-            resetIdle()
-            onFrame(lines.join('\n'))
-          }
-          eventType = 'message'
-          lines = []
-        } else if (line.startsWith('event:')) eventType = line.slice(6).trim()
-        else if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+      for (const frame of parser.frames(decoder.decode(value, { stream: true }))) {
+        if (frame.event === 'message' && frame.data) {
+          resetIdle()
+          onFrame(frame.data)
+        }
       }
     }
     streamSignal.throwIfAborted()
