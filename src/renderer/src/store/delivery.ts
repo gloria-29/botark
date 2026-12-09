@@ -354,7 +354,40 @@ export function createWorkspaceSerializer(maxPerBot = PERSISTED_MESSAGES_PER_BOT
     return false
   }
 
-  return { serialize, compact }
+  const serializeBotMessages = (list: ChatMessage[]): string => {
+    let arr = listJson.get(list)
+    if (arr === undefined) {
+      const recent = list.length > maxPerBot ? list.slice(-maxPerBot) : list
+      arr = `[${recent.map(serializeMessage).join(',')}]`
+      listJson.set(list, arr)
+    }
+    return arr
+  }
+
+  const serializeCompactedBotMessages = (list: ChatMessage[], tier: number): { json: string; count: number; bytes: number } => {
+    const limit = WORKSPACE_COMPACTION_LIMITS[tier]!
+    if (limit.count <= 0) return { json: '[]', count: 0, bytes: limit.bytes }
+    const capped = list.length > maxPerBot ? list.slice(-maxPerBot) : list
+    const recent = capped.length > limit.count ? capped.slice(-limit.count) : capped
+    return {
+      json: `[${recent.map((m) => serializeCompactedMessage(m, limit, tier)).join(',')}]`,
+      count: recent.length,
+      bytes: limit.bytes
+    }
+  }
+
+  const serializeEnvelope = <S extends Record<string, unknown>>(
+    value: { state: S; version?: number; messageShards?: Record<string, number> }
+  ): string => assembleWorkspaceEnvelope(value, (_key, slice) => serializeSlice(slice))
+
+  return {
+    serialize,
+    compact,
+    serializeBotMessages,
+    serializeCompactedBotMessages,
+    serializeEnvelope,
+    compactionTiers: WORKSPACE_COMPACTION_LIMITS.length
+  }
 }
 
 function tryCompactWorkspace(rawJson: string, write: (value: string) => void): boolean {

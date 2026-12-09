@@ -204,7 +204,7 @@ describe('Account status sync (Qoder-2x / Hark-*) & per-bot WebSession view pinn
   it('skips transient writes and coalesces message deltas before serializing the workspace', () => {
     vi.useFakeTimers()
     const saved = vi.fn()
-    vi.stubGlobal('localStorage', { getItem: () => null, setItem: saved, removeItem: () => {} })
+    vi.stubGlobal('localStorage', { length: 0, key: () => null, getItem: () => null, setItem: saved, removeItem: () => {} })
     const bot = useBotStore.getState().bots[0]!
     const accountId = bot.activeAccountId
     useBotStore.getState().setAccountStatus(accountId, 'online')
@@ -227,10 +227,12 @@ describe('Account status sync (Qoder-2x / Hark-*) & per-bot WebSession view pinn
     expect(markup.toJSON).not.toHaveBeenCalled()
     vi.advanceTimersByTime(1)
 
-    expect(saved).toHaveBeenCalledOnce()
+    expect(saved).toHaveBeenCalledTimes(2)
     expect(markup.toJSON).toHaveBeenCalledOnce()
-    const snapshot = JSON.parse(saved.mock.calls[0]![1]).state
-    expect(snapshot.messages[bot.id][0].text).toBe('Final text')
+    const shardCall = saved.mock.calls.find(([key]) => String(key).endsWith(`:bot:${encodeURIComponent(bot.id)}`))!
+    const envelopeCall = saved.mock.calls.find(([key]) => key === 'bothub-workspace-v1')!
+    expect(JSON.parse(shardCall[1])[0].text).toBe('Final text')
+    const snapshot = JSON.parse(envelopeCall[1]).state
     expect(snapshot.accounts[accountId].pending).toBeUndefined()
   })
 

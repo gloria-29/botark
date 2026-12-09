@@ -289,12 +289,15 @@ it('bench: applies 200 streaming deltas to a 2,000-message transcript across 100
   record('store_stream_2000msg_200deltas_ms', elapsed, steps * finalList.length, errors, { messages: finalList.length, bots: 100, deltas: steps })
 })
 
-it('bench: persists a 15-bot workspace (6,000 messages) across 50 streaming flushes', () => {
-  let storedLength = 0
+it('bench: persists and rehydrates a 15-bot workspace (6,000 messages) across 50 streaming flushes', async () => {
+  const map = new Map<string, string>()
+  let bytesWritten = 0
   vi.stubGlobal('localStorage', {
-    getItem: () => null,
-    setItem: (_k: string, v: string) => { storedLength = v.length },
-    removeItem: () => undefined
+    get length() { return map.size },
+    key: (i: number) => [...map.keys()][i] ?? null,
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => { bytesWritten += k.length + v.length; map.set(k, v) },
+    removeItem: (k: string) => { map.delete(k) }
   })
   try {
     const bots = Array.from({ length: 15 }, (_, i) => makeBot(`bot_persist_${i}`, `acc_persist_${i}`))
@@ -303,11 +306,11 @@ it('bench: persists a 15-bot workspace (6,000 messages) across 50 streaming flus
     const target = bots[0]!
     useBotStore.setState({ bots, accounts, messages, selectedBotId: target.id })
     flushWorkspacePersistence()
+    bytesWritten = 0
 
     const reply = buildMarkdownReport(10)
     const flushes = 50
     let errors = 0
-    let savedBytes = 0
     const start = performance.now()
     for (let i = 0; i < flushes; i++) {
       useBotStore.getState().applyMessageDelta(
@@ -319,10 +322,15 @@ it('bench: persists a 15-bot workspace (6,000 messages) across 50 streaming flus
       flushWorkspacePersistence()
     }
     const elapsed = performance.now() - start
-    savedBytes = storedLength
+    const rehydrateStart = performance.now()
+    await useBotStore.persist.rehydrate()
+    const rehydrateMs = performance.now() - rehydrateStart
+    const restored = Object.values(useBotStore.getState().messages).reduce((sum, list) => sum + list.length, 0)
     expect(errors).toBe(0)
-    expect(savedBytes).toBeGreaterThan(1_000_000)
-    record('workspace_persist_15bots_50flushes_ms', elapsed, flushes * 6_000, errors, { bots: 15, messages: 6_000, flushes, savedBytes })
+    expect(restored).toBe(6_000)
+    record('workspace_persist_15bots_50flushes_ms', elapsed, flushes * 6_000, errors, { bots: 15, messages: 6_000, flushes, bytesWritten })
+    record('workspace_mib_written_50flushes', bytesWritten / (1024 * 1024), flushes, errors, { bytesWritten })
+    record('workspace_rehydrate_15bots_ms', rehydrateMs, restored, errors, { messages: restored })
   } finally {
     vi.unstubAllGlobals()
   }

@@ -11,7 +11,7 @@ import { cn } from '@/lib/cn'
 import { useT, t } from '@/lib/i18n'
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
-import { useBotStore } from '@/store/botStore'
+import { clearWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { usePrefsStore, type Locale, type ThemePref } from '@/store/prefsStore'
 import { errorMessage, PLATFORM_LABELS } from './PlatformAccountsSection'
 import type { SettingsActivity } from './SettingsView'
@@ -296,7 +296,7 @@ export function GeneralSettingsSection({
       if (factoryReset) {
         const workspace = useBotStore.getState()
         await workspace.resetWorkspace()
-        localStorage.removeItem('bothub-workspace-v1')
+        clearWorkspacePersistence()
         if (localStorage.getItem('bothub-workspace-v1') !== null) {
           throw new Error(tr('Could not remove the saved workspace'))
         }

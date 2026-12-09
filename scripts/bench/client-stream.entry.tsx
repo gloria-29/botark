@@ -169,7 +169,16 @@ function benchChatWithSidebar(steps: number): { ms: number; textLength: number }
   }
 }
 
-function benchWorkspacePersist(flushes: number): { ms: number; savedChars: number } {
+function persistedWorkspaceBytes(): number {
+  let total = 0
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (key?.startsWith('bothub-workspace-v1')) total += (localStorage.getItem(key)?.length ?? 0) + key.length
+  }
+  return total
+}
+
+async function benchWorkspacePersist(flushes: number): Promise<{ ms: number; bytesWritten: number; rehydrateMs: number; restoredMessages: number }> {
   const bots = Array.from({ length: 15 }, (_, i) => ({
     ...bot,
     id: `bot_persist_${i}`,
@@ -182,19 +191,35 @@ function benchWorkspacePersist(flushes: number): { ms: number; savedChars: numbe
   const reply = buildMarkdownReport(10)
   useBotStore.setState({ bots, accounts, messages, selectedBotId: target.id })
   flushWorkspacePersistence()
-  const start = performance.now()
-  for (let i = 0; i < flushes; i++) {
-    useBotStore.getState().applyMessageDelta(
-      'msg_persist_live',
-      target.id,
-      target.activeAccountId,
-      reply.slice(0, Math.ceil((reply.length * (i + 1)) / flushes))
-    )
-    flushWorkspacePersistence()
+
+  const originalSetItem = Storage.prototype.setItem
+  let bytesWritten = 0
+  Storage.prototype.setItem = function (key: string, value: string) {
+    bytesWritten += key.length + value.length
+    return originalSetItem.call(this, key, value)
   }
-  const ms = performance.now() - start
-  const savedChars = localStorage.getItem('bothub-workspace-v1')?.length ?? 0
-  return { ms, savedChars }
+  let ms = 0
+  try {
+    const start = performance.now()
+    for (let i = 0; i < flushes; i++) {
+      useBotStore.getState().applyMessageDelta(
+        'msg_persist_live',
+        target.id,
+        target.activeAccountId,
+        reply.slice(0, Math.ceil((reply.length * (i + 1)) / flushes))
+      )
+      flushWorkspacePersistence()
+    }
+    ms = performance.now() - start
+  } finally {
+    Storage.prototype.setItem = originalSetItem
+  }
+
+  const rehydrateStart = performance.now()
+  await useBotStore.persist.rehydrate()
+  const rehydrateMs = performance.now() - rehydrateStart
+  const restoredCount = Object.values(useBotStore.getState().messages).reduce((sum, list) => sum + list.length, 0)
+  return { ms, bytesWritten, rehydrateMs, restoredMessages: restoredCount }
 }
 
 async function runAll(rounds: number) {
@@ -204,17 +229,21 @@ async function runAll(rounds: number) {
   benchMessageList(20)
   benchMarkdown(20)
   benchChatWithSidebar(20)
-  benchWorkspacePersist(2)
+  await benchWorkspacePersist(2)
   for (let r = 0; r < rounds; r++) {
     const ml = benchMessageList(steps)
     const md = benchMarkdown(steps)
     const chat = benchChatWithSidebar(steps)
-    const persist = benchWorkspacePersist(50)
-    if (!ml.textLength || !md.textLength || !chat.textLength || !persist.savedChars) throw new Error('empty render')
+    const persist = await benchWorkspacePersist(50)
+    if (!ml.textLength || !md.textLength || !chat.textLength || persist.restoredMessages < 6_000 || !persistedWorkspaceBytes()) {
+      throw new Error('empty render or lost messages')
+    }
     ;(results['client_messagelist_500msg_200deltas_ms'] ??= []).push(ml.ms)
     ;(results['client_markdown_60section_200deltas_ms'] ??= []).push(md.ms)
     ;(results['client_chat_with_sidebar_200deltas_ms'] ??= []).push(chat.ms)
     ;(results['client_workspace_persist_15bots_50flushes_ms'] ??= []).push(persist.ms)
+    ;(results['client_workspace_mib_written_50flushes'] ??= []).push(persist.bytesWritten / (1024 * 1024))
+    ;(results['client_workspace_rehydrate_15bots_ms'] ??= []).push(persist.rehydrateMs)
     await new Promise((resolve) => setTimeout(resolve, 30))
   }
   const summary: Record<string, { medianMs: number; minMs: number; maxMs: number; runs: number }> = {}

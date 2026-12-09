@@ -1,6 +1,6 @@
 import { thoughtTools } from '@adapters/gemini/adapter'
 import { create } from 'zustand'
-import { persist, type PersistStorage } from 'zustand/middleware'
+import { persist } from 'zustand/middleware'
 import { shallow } from 'zustand/shallow'
 import { adapterRegistry } from '@adapters/registry'
 import { AdapterError, type AttachmentMeta, type ConnectionStatus, type IncomingMessage, type PlatformId, type SendReceipt } from '@adapters/types'
@@ -17,10 +17,11 @@ import {
   nameOrPlatformDefault, newCueBotName, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, syncedCueBotName, uniqueGroupName
 } from './botNaming'
 import {
-  ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, createSafeStorage, createWorkspaceSerializer,
-  deliveryAfterError, formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS,
-  SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
+  ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, deliveryAfterError,
+  formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT,
+  SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
 } from './delivery'
+import { createShardedWorkspaceStorage } from './workspaceStorage'
 import {
   antigravityHistory, cueHistory, dotHistory, dsBotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages,
   mergeIncomingReply, mergeReplyDelta, museHistory, sameChatMessage
@@ -60,43 +61,29 @@ function partializeWorkspace(state: BotHubState) {
   }
 }
 
+export const WORKSPACE_STORAGE_KEY = 'bothub-workspace-v1'
+
 type WorkspaceSnapshot = ReturnType<typeof partializeWorkspace>
-const workspaceSerializer = createWorkspaceSerializer()
-let lastWorkspace: WorkspaceSnapshot | undefined
 let warnedStorage = false
-let pendingWorkspaceValue: { state: WorkspaceSnapshot; version?: number } | undefined
-const workspaceBacking = createSafeStorage(
-  () => (typeof localStorage === 'undefined' ? undefined : localStorage),
-  (error) => {
-    lastWorkspace = undefined
+const workspacePersistence = createShardedWorkspaceStorage<WorkspaceSnapshot>({
+  name: WORKSPACE_STORAGE_KEY,
+  backing: () => {
+    try {
+      return typeof localStorage === 'undefined' ? undefined : localStorage
+    } catch {
+      return undefined
+    }
+  },
+  onError: (error) => {
     if (warnedStorage) return
     warnedStorage = true
     console.warn('[bothub] could not save workspace:', error instanceof Error ? error.name : 'error')
   },
-  {
-    debounceMs: 350,
-    compact: (rawJson, write) => pendingWorkspaceValue ? workspaceSerializer.compact(pendingWorkspaceValue, rawJson, write) : undefined
-  }
-)
-const workspaceStorage: PersistStorage<WorkspaceSnapshot> = {
-  getItem(name) {
-    const saved = workspaceBacking.getItem(name)
-    return saved ? JSON.parse(saved) : null
-  },
-  setItem(name, value) {
-    if (lastWorkspace && shallow(lastWorkspace, value.state)) return
-    const state = value.state
-    lastWorkspace = state
-    pendingWorkspaceValue = value
-    workspaceBacking.setItem(name, () => workspaceSerializer.serialize(value))
-  },
-  removeItem(name) {
-    lastWorkspace = undefined
-    workspaceBacking.removeItem(name)
-  }
-}
+  debounceMs: 350
+})
 
-export const flushWorkspacePersistence = workspaceBacking.flush
+export const flushWorkspacePersistence = workspacePersistence.flush
+export const clearWorkspacePersistence = workspacePersistence.clearAll
 
 if (typeof window !== 'undefined') {
   window.addEventListener?.('beforeunload', flushWorkspacePersistence)
@@ -3191,8 +3178,8 @@ export const useBotStore = create<BotHubState>()(
   }
   },
   {
-    name: 'bothub-workspace-v1',
-    storage: workspaceStorage,
+    name: WORKSPACE_STORAGE_KEY,
+    storage: workspacePersistence.storage,
     // Nothing is in flight after a restart; drop stale `sending`/`pending`.
     merge: (persisted, current) => {
       const restored = { ...current, ...sanitizePersisted((persisted ?? {}) as Partial<BotHubState>) }
@@ -3201,10 +3188,7 @@ export const useBotStore = create<BotHubState>()(
         webSessionOpen: restored.selectedBotId ? restored.webSessionByBot[restored.selectedBotId] === true : false
       }
     },
-    partialize: partializeWorkspace,
-    onRehydrateStorage: () => (state) => {
-      if (state) lastWorkspace = partializeWorkspace(state)
-    }
+    partialize: partializeWorkspace
   }
 )
 )
