@@ -61,7 +61,7 @@
     "https-proxy-agent": "^9.1.0",
     "qrcode": "^1.5.4",
     "socks-proxy-agent": "^10.1.0",
-    "undici": "^8.12.4",
+    "undici": "^8.14.1",
     "ws": "^8.23.1",
     "yaml": "^2.9.1"
   },
