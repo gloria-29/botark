@@ -9,6 +9,7 @@ import {
   formatDeliveryError,
   INTERRUPTED_REPLY_TEXT,
   createSafeStorage,
+  createWorkspaceSerializer,
   INTERRUPTED_SEND_TEXT,
   SEND_STILL_PENDING_TEXT,
   SUPERSEDED_REPLY_TEXT,
@@ -353,5 +354,111 @@ describe('hasLostAttachments', () => {
     expect(hasLostAttachments({ attachments: [{ name: 'a.png', mimeType: 'image/png' } as never] })).toBe(true)
     expect(hasLostAttachments({ attachments: [{ name: 'a.png', mimeType: 'image/png', dataBase64: 'AA==' } as never] })).toBe(false)
     expect(hasLostAttachments({})).toBe(false)
+  })
+})
+
+describe('createWorkspaceSerializer', () => {
+  function referenceSerialize(value: { state: Record<string, unknown>; version?: number }): string {
+    return JSON.stringify({
+      ...value,
+      state: {
+        ...value.state,
+        messages: toPersistedMessages(value.state['messages'] as Record<string, ChatMessage[]>)
+      }
+    })
+  }
+
+  function buildWorkspaceSnapshot(step: number) {
+    const baseMessages = (botId: string, count: number): ChatMessage[] =>
+      Array.from({ length: count }, (_, i) => msg({
+        id: `${botId}-${i}`,
+        botId,
+        role: i % 2 ? 'bot' : 'user',
+        text: `Turn ${i} body ${'x'.repeat(i % 50)}`,
+        createdAt: 1_700_000_000_000 + i,
+        ...(i === 3 ? {
+          attachments: [{ id: 'att', name: 'pic.png', mimeType: 'image/png', dataBase64: 'AAAA' } as never],
+          media: [
+            { kind: 'image' as const, path: 'data:image/png;base64,AAAA', name: 'inline.png' },
+            { kind: 'file' as const, path: 'workspace/report.pdf', name: 'report.pdf' }
+          ]
+        } : {})
+      }))
+    const listA = baseMessages('bot"a', 420)
+    const listB = baseMessages('bot-b', 40)
+    const live: ChatMessage = msg({ id: 'live', botId: 'bot-b', role: 'bot', text: 'Streaming '.repeat(step + 1) })
+    return {
+      state: {
+        groups: [{ id: 'g1', name: 'Work' }],
+        bots: [{ id: 'bot-b', name: 'Bot' }],
+        accounts: { a: { id: 'a', status: 'busy' } },
+        messages: { 'bot"a': listA, 'bot-b': [...listB, live] },
+        selectedBotId: 'bot-b',
+        sidebarWidth: 280,
+        optionalUndef: undefined
+      },
+      version: 0
+    }
+  }
+
+  it('serializes incrementally byte-for-byte identically to JSON.stringify + toPersistedMessages', () => {
+    const serializer = createWorkspaceSerializer()
+    for (let step = 0; step < 5; step++) {
+      const value = buildWorkspaceSnapshot(step)
+      expect(serializer.serialize(value)).toBe(referenceSerialize(value))
+    }
+  })
+
+  it('compacts from state byte-for-byte identically to the raw-JSON quota fallback at every tier', () => {
+    const value = {
+      state: {
+        bots: [{ id: 'b', name: 'Saved bot' }],
+        messages: {
+          b: [
+            ...Array.from({ length: 150 }, (_, i) => msg({ id: `m_${i}`, text: '海\n'.repeat(i === 149 ? 40_000 : 30) })),
+            msg({
+              id: 'media',
+              role: 'bot',
+              text: 'with media',
+              media: [{ kind: 'image' as const, path: `data:image/png;base64,${'A'.repeat(20_000)}` }],
+              richWidgets: [{ kind: 'html' as const, widgetId: 'w', html: 'h'.repeat(10_000) }]
+            })
+          ]
+        }
+      },
+      version: 0
+    }
+    const serializer = createWorkspaceSerializer()
+    const rawJson = serializer.serialize(value)
+
+    for (const maxChars of [500_000, 60_000, 20_000, 5_000, 1_000, 100]) {
+      let expected = ''
+      const fallback = createSafeStorage(() => ({
+        getItem: () => null,
+        removeItem: () => undefined,
+        setItem: (_k, v) => {
+          if (v.length > maxChars) throw new DOMException('full', 'QuotaExceededError')
+          expected = v
+        }
+      }))
+      fallback.setItem('workspace', rawJson)
+
+      let actual = ''
+      const incremental = createSafeStorage(
+        () => ({
+          getItem: () => null,
+          removeItem: () => undefined,
+          setItem: (_k, v) => {
+            if (v.length > maxChars) throw new DOMException('full', 'QuotaExceededError')
+            actual = v
+          }
+        }),
+        () => undefined,
+        { compact: (raw, write) => serializer.compact(value, raw, write) }
+      )
+      incremental.setItem('workspace', rawJson)
+      expect(actual).toBe(expected)
+      expect(actual.length).toBeGreaterThan(0)
+    }
   })
 })

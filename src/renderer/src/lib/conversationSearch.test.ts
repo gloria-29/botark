@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { CollabRoom, RoomMessage } from '@/rooms/model'
 import { buildSearchSnippet, findMessageMatchIds, searchRoomMessages } from './conversationSearch'
 
@@ -19,6 +19,24 @@ describe('findMessageMatchIds', () => {
   it('preserves transcript order for legacy room posts and tied timestamps', () => {
     const posts = [{ id: 'a', text: '✓' }, { id: 'b', text: '✓', createdAt: 20 }, { id: 'c', text: '✓' }, { id: 'd', text: '✓', createdAt: 20 }]
     expect(findMessageMatchIds(posts, '✓')).toEqual(['a', 'b', 'c', 'd'])
+  })
+
+  it('reuses lowercase text for unchanged messages while reflecting edited messages', () => {
+    const first = { id: '1', text: 'Hello World', createdAt: 1 }
+    const second = { id: '2', text: 'Streaming reply', createdAt: 2 }
+    expect(findMessageMatchIds([first, second], 'hello')).toEqual(['1'])
+    const original = String.prototype.toLowerCase
+    let firstLowerCalls = 0
+    const spy = vi.spyOn(String.prototype, 'toLowerCase').mockImplementation(function (this: string) {
+      if (String(this) === first.text) firstLowerCalls++
+      return original.call(this)
+    })
+    try {
+      expect(findMessageMatchIds([first, { ...second, text: 'Hello again' }], 'hello')).toEqual(['1', '2'])
+      expect(firstLowerCalls).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 

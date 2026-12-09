@@ -5,7 +5,7 @@ import { cn } from '@/lib/cn'
 import { formatClock } from '@/lib/format'
 import { useBotStore } from '@/store/botStore'
 import { SEND_STILL_PENDING_TEXT } from '@/store/delivery'
-import type { ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
+import type { Bot, ChatMessage, ChatOptionWidget, ChatRichWidget, ChatToolCall } from '@/types'
 import { getBridge } from '@/lib/bridge'
 import { ArkExportDocSvg, ArkHandoffCurveSvg, ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { ConnectorIcon } from '@/components/ui/ConnectorIcon'
@@ -18,7 +18,15 @@ import { SessionInteractiveCard } from './SessionInteractiveCard'
 import { triggerShareConversation } from './ShareConversationDialog'
 import { t } from '@/lib/i18n'
 
+const ARTICLE_ICON = <FileText className="size-4" aria-hidden />
+const OPEN_PANEL_ICON = <Maximize2 className="size-3" />
+const OPEN_PANEL_SMALL_ICON = <Maximize2 className="size-3 shrink-0" />
+const QUOTE_ICON = <ArkHandoffCurveSvg className="size-3 shrink-0" />
+const COPY_ICON = <Copy className="size-3 shrink-0" />
+const SHARE_ICON = <ArkExportDocSvg className="size-3 shrink-0" />
+
 interface MessageBubbleProps {
+  bot?: Bot
   message: ChatMessage
   /** First bubble of a run from the same sender (gets the tail corner). */
   isFirstInRun: boolean
@@ -892,6 +900,7 @@ function OptionChips({ message, widget }: { message: ChatMessage; widget: ChatOp
 }
 
 export const MessageBubble = memo(function MessageBubble({
+  bot,
   message,
   isFirstInRun: _isFirstInRun,
   isLastInRun,
@@ -907,7 +916,8 @@ export const MessageBubble = memo(function MessageBubble({
   const setActiveDocument = useBotStore((s) => s.setActiveDocument)
   const setReplyTarget = useBotStore((s) => s.setReplyTarget)
   const openWebSessionAt = useBotStore((s) => s.openWebSessionAt)
-  const botMeta = useBotStore((s) => s.bots.find((b) => b.id === message.botId))
+  const fallbackBot = useBotStore((s) => (bot ? undefined : s.bots.find((b) => b.id === message.botId)))
+  const botMeta = bot ?? fallbackBot
   const [articleExpanded, setArticleExpanded] = useState(false)
   const [copiedMsg, setCopiedMsg] = useState(false)
   const [reactedEmoji, setReactedEmoji] = useState<string | null>(null)
@@ -1066,7 +1076,7 @@ export const MessageBubble = memo(function MessageBubble({
                 className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
               >
                 <span className="grid size-8 shrink-0 place-items-center rounded-xl bg-accent-50 text-accent-600">
-                  <FileText className="size-4" aria-hidden />
+                  {ARTICLE_ICON}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[13.5px] font-semibold text-ink">{reportTitle}</span>
@@ -1095,7 +1105,7 @@ export const MessageBubble = memo(function MessageBubble({
                   }
                   className="inline-flex items-center gap-1 rounded-full bg-accent-600 px-3 py-1 text-[11.5px] font-medium text-white shadow-hairline hover:bg-accent-700"
                 >
-                  <Maximize2 className="size-3" />{desktopCopy(" 右侧画布阅读", " Read in side panel")}</button>
+                  {OPEN_PANEL_ICON}{desktopCopy(" 右侧画布阅读", " Read in side panel")}</button>
               </div>
             </div>
 
@@ -1231,7 +1241,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={desktopCopy("引用回复", "Reply with quote")}
                   className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <ArkHandoffCurveSvg className="size-3 shrink-0" />
+                  {QUOTE_ICON}
                   <span>{desktopCopy("引用", "Quote")}</span>
                 </button>
               )}
@@ -1246,7 +1256,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={desktopCopy("引用此消息回复", "Quote this message in a reply")}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <ArkHandoffCurveSvg className="size-3 shrink-0" />
+                  {QUOTE_ICON}
                   <span>{desktopCopy("引用", "Quote")}</span>
                 </button>
                 <button
@@ -1255,7 +1265,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={t('Copy')}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  {copiedMsg ? <Check className="size-3 shrink-0 text-status-online" /> : <Copy className="size-3 shrink-0" />}
+                  {copiedMsg ? <Check className="size-3 shrink-0 text-status-online" /> : COPY_ICON}
                   <span>{copiedMsg ? desktopCopy("已复制", "Copied") : t('Copy')}</span>
                 </button>
                 <button
@@ -1264,7 +1274,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={desktopCopy("生成共享页面", "Create a shareable page")}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <ArkExportDocSvg className="size-3 shrink-0" />
+                  {SHARE_ICON}
                   <span>{desktopCopy("分享", "Share")}</span>
                 </button>
                 <button
@@ -1280,7 +1290,7 @@ export const MessageBubble = memo(function MessageBubble({
                   title={desktopCopy("在右侧画布展开阅读", "Read in the side panel")}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] text-ink-secondary hover:bg-hover hover:text-ink"
                 >
-                  <Maximize2 className="size-3 shrink-0" />
+                  {OPEN_PANEL_SMALL_ICON}
                   <span>{desktopCopy("右侧阅读", "Read in side panel")}</span>
                 </button>
                 {botMeta?.platformId === 'grok' && botMeta.selectedAgentId && (

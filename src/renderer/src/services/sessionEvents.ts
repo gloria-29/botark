@@ -1,6 +1,17 @@
 import type { AdapterEvent } from '@adapters/types'
 import type { Bot } from '@/types'
 
+let indexedBots: readonly Bot[] | undefined
+let botsById = new Map<string, Bot>()
+
+function botById(bots: readonly Bot[], id: string): Bot | undefined {
+  if (indexedBots !== bots) {
+    indexedBots = bots
+    botsById = new Map(bots.map((bot) => [bot.id, bot]))
+  }
+  return botsById.get(id)
+}
+
 export function getEventBot(
   bots: readonly Bot[],
   accountId: string,
@@ -13,7 +24,8 @@ export function getEventBot(
     (!sessionId || !bot.activeSessionId || bot.activeSessionId === sessionId)
   // Adapters use accountId only when there is no explicit bot ID.
   if (conversationId && conversationId !== accountId) {
-    return bots.find((bot) => bot.id === conversationId && matches(bot))
+    const bot = botById(bots, conversationId)
+    return bot && matches(bot) ? bot : undefined
   }
   if (sessionId) {
     const exact = bots.find((bot) => bot.activeAccountId === accountId && bot.activeSessionId === sessionId)

@@ -200,6 +200,163 @@ export function toPersistedMessages(
 const QUOTA_FALLBACK_BYTES = 4 * 1024 * 1024
 const OMITTED_BODY = '[Message body omitted from local history]'
 
+const WORKSPACE_COMPACTION_LIMITS = [
+  { count: Infinity, text: 64 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES },
+  { count: 120, text: 8 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES / 2 },
+  { count: 30, text: 2048, html: 8192, bytes: QUOTA_FALLBACK_BYTES / 4 },
+  { count: 30, text: 256, html: 0, bytes: 128 * 1024 },
+  { count: 1, text: 0, html: 0, bytes: 32 * 1024 },
+  { count: 0, text: 0, html: 0, bytes: QUOTA_FALLBACK_BYTES }
+]
+
+type CompactionLimit = (typeof WORKSPACE_COMPACTION_LIMITS)[number]
+
+function stripAttachmentBytes(message: ChatMessage): ChatMessage {
+  return message.attachments?.some((a) => a.dataBase64)
+    ? { ...message, attachments: message.attachments.map(({ dataBase64: _bytes, ...rest }) => rest) }
+    : message
+}
+
+function compactWorkspaceMessage(m: ChatMessage, limit: CompactionLimit): ChatMessage {
+  const rawText = typeof m.text === 'string' ? m.text : ''
+  return {
+    ...m,
+    text: rawText.length > limit.text ? `${OMITTED_BODY}\n${rawText.slice(0, limit.text)}` : rawText,
+    media: m.media?.filter((part) => !/^data:/i.test(part.path)),
+    richWidgets: m.richWidgets?.filter((w) => w.kind !== 'html' || w.html.length <= limit.html)
+  }
+}
+
+function assembleWorkspaceEnvelope<S extends Record<string, unknown>>(
+  value: { state: S; version?: number },
+  encodeSlice: (key: string, slice: unknown) => string | undefined
+): string {
+  const state = value.state
+  const stateParts: string[] = []
+  for (const key of Object.keys(state)) {
+    const slice = state[key]
+    if (slice === undefined) continue
+    const encoded = encodeSlice(key, slice)
+    if (encoded !== undefined) stateParts.push(`${JSON.stringify(key)}:${encoded}`)
+  }
+  const stateJson = `{${stateParts.join(',')}}`
+  const rootParts: string[] = []
+  let hasState = false
+  for (const key of Object.keys(value) as Array<keyof typeof value>) {
+    const v = value[key]
+    if (v === undefined) continue
+    if (key === 'state') {
+      hasState = true
+      rootParts.push(`${JSON.stringify(key)}:${stateJson}`)
+    } else {
+      rootParts.push(`${JSON.stringify(key)}:${JSON.stringify(v)}`)
+    }
+  }
+  if (!hasState) rootParts.push(`"state":${stateJson}`)
+  return `{${rootParts.join(',')}}`
+}
+
+/**
+ * Incremental serializer for workspace persistence. During streaming only one
+ * message in one bot changes, so caching JSON per immutable message, per bot
+ * list, and per state slice avoids re-serializing every bot's history on each
+ * debounced save. Produces the exact JSON of `JSON.stringify({ ...value,
+ * state: { ...value.state, messages: toPersistedMessages(value.state.messages) } })`.
+ */
+export function createWorkspaceSerializer(maxPerBot = PERSISTED_MESSAGES_PER_BOT) {
+  const messageJson = new WeakMap<ChatMessage, string>()
+  const compactedMessageJson = new WeakMap<ChatMessage, string[]>()
+  const listJson = new WeakMap<ChatMessage[], string>()
+  const sliceJson = new WeakMap<object, string>()
+
+  const serializeMessage = (message: ChatMessage): string => {
+    let json = messageJson.get(message)
+    if (json === undefined) {
+      json = JSON.stringify(stripAttachmentBytes(message))
+      messageJson.set(message, json)
+    }
+    return json
+  }
+
+  const serializeCompactedMessage = (message: ChatMessage, limit: CompactionLimit, tier: number): string => {
+    let tiers = compactedMessageJson.get(message)
+    const cached = tiers?.[tier]
+    if (cached !== undefined) return cached
+    const json = JSON.stringify(compactWorkspaceMessage(stripAttachmentBytes(message), limit))
+    if (!tiers) compactedMessageJson.set(message, (tiers = []))
+    tiers[tier] = json
+    return json
+  }
+
+  const serializeSlice = (slice: unknown): string => {
+    if (slice !== null && typeof slice === 'object') {
+      const hit = sliceJson.get(slice)
+      if (hit !== undefined) return hit
+    }
+    const json = JSON.stringify(slice)
+    if (slice !== null && typeof slice === 'object' && json !== undefined) sliceJson.set(slice, json)
+    return json
+  }
+
+  const serializeMessages = (messages: Record<string, ChatMessage[]>): string => {
+    const parts: string[] = []
+    for (const botId of Object.keys(messages)) {
+      const list = messages[botId]
+      if (list === undefined) continue
+      let arr = listJson.get(list)
+      if (arr === undefined) {
+        const recent = list.length > maxPerBot ? list.slice(-maxPerBot) : list
+        arr = `[${recent.map(serializeMessage).join(',')}]`
+        listJson.set(list, arr)
+      }
+      parts.push(`${JSON.stringify(botId)}:${arr}`)
+    }
+    return `{${parts.join(',')}}`
+  }
+
+  const serialize = <S extends Record<string, unknown>>(value: { state: S; version?: number }): string =>
+    assembleWorkspaceEnvelope(value, (key, slice) =>
+      key === 'messages' ? serializeMessages(slice as Record<string, ChatMessage[]>) : serializeSlice(slice)
+    )
+
+  const compact = <S extends Record<string, unknown>>(
+    value: { state: S; version?: number },
+    rawJson: string,
+    write: (snapshot: string) => void
+  ): boolean | undefined => {
+    const histories = value.state['messages']
+    if (!histories || typeof histories !== 'object' || Array.isArray(histories)) return undefined
+    const entries = Object.entries(histories as Record<string, ChatMessage[]>)
+    for (let tier = 0; tier < WORKSPACE_COMPACTION_LIMITS.length; tier++) {
+      const limit = WORKSPACE_COMPACTION_LIMITS[tier]!
+      let messagesJson = '{}'
+      if (limit.count > 0) {
+        const parts: string[] = []
+        for (const [botId, list] of entries) {
+          if (!Array.isArray(list)) continue
+          const capped = list.length > maxPerBot ? list.slice(-maxPerBot) : list
+          const recent = capped.length > limit.count ? capped.slice(-limit.count) : capped
+          parts.push(`${JSON.stringify(botId)}:[${recent.map((m) => serializeCompactedMessage(m, limit, tier)).join(',')}]`)
+        }
+        messagesJson = `{${parts.join(',')}}`
+      }
+      const candidate = assembleWorkspaceEnvelope(value, (key, slice) =>
+        key === 'messages' ? messagesJson : serializeSlice(slice)
+      )
+      if ((limit.count > 0 && candidate.length * 2 > limit.bytes) || candidate === rawJson) continue
+      try {
+        write(candidate)
+        return true
+      } catch {
+        /* try the next smaller snapshot */
+      }
+    }
+    return false
+  }
+
+  return { serialize, compact }
+}
+
 function tryCompactWorkspace(rawJson: string, write: (value: string) => void): boolean {
   try {
     const parsed = JSON.parse(rawJson) as {
@@ -208,28 +365,12 @@ function tryCompactWorkspace(rawJson: string, write: (value: string) => void): b
     }
     if (!parsed?.state?.messages || typeof parsed.state.messages !== 'object') return false
     const histories = Object.entries(parsed.state.messages)
-    const limits = [
-      { count: Infinity, text: 64 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES },
-      { count: 120, text: 8 * 1024, html: Infinity, bytes: QUOTA_FALLBACK_BYTES / 2 },
-      { count: 30, text: 2048, html: 8192, bytes: QUOTA_FALLBACK_BYTES / 4 },
-      { count: 30, text: 256, html: 0, bytes: 128 * 1024 },
-      { count: 1, text: 0, html: 0, bytes: 32 * 1024 },
-      { count: 0, text: 0, html: 0, bytes: QUOTA_FALLBACK_BYTES }
-    ]
-    for (const limit of limits) {
+    for (const limit of WORKSPACE_COMPACTION_LIMITS) {
       const messages: Record<string, ChatMessage[]> = {}
       if (limit.count > 0) {
         for (const [botId, list] of histories) {
           if (!Array.isArray(list)) continue
-          messages[botId] = list.slice(-limit.count).map((m) => {
-            const rawText = typeof m.text === 'string' ? m.text : ''
-            return {
-              ...m,
-              text: rawText.length > limit.text ? `${OMITTED_BODY}\n${rawText.slice(0, limit.text)}` : rawText,
-              media: m.media?.filter((part) => !/^data:/i.test(part.path)),
-              richWidgets: m.richWidgets?.filter((w) => w.kind !== 'html' || w.html.length <= limit.html)
-            }
-          })
+          messages[botId] = list.slice(-limit.count).map((m) => compactWorkspaceMessage(m, limit))
         }
       }
       const value = JSON.stringify({ ...parsed, state: { ...parsed.state, messages } })
@@ -255,7 +396,14 @@ function tryCompactWorkspace(rawJson: string, write: (value: string) => void): b
 export function createSafeStorage(
   backing: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | undefined,
   onError: (error: unknown) => void = () => undefined,
-  { debounceMs = 0 }: { debounceMs?: number } = {}
+  {
+    debounceMs = 0,
+    compact
+  }: {
+    debounceMs?: number
+    /** State-aware compaction fast path; return undefined to fall back to parsing rawJson. */
+    compact?: (rawJson: string, write: (snapshot: string) => void) => boolean | undefined
+  } = {}
 ) {
   type Value = string | (() => string)
   const pending = new Map<string, Value>()
@@ -270,7 +418,11 @@ export function createSafeStorage(
         store.setItem(name, serialized)
       } catch (error) {
         const quota = error instanceof Error && (error.name === 'QuotaExceededError' || error.message.includes('QuotaExceededError'))
-        if (!quota || !tryCompactWorkspace(serialized, (snapshot) => store.setItem(name, snapshot))) throw error
+        if (!quota) throw error
+        const save = (snapshot: string) => store.setItem(name, snapshot)
+        const handled = compact ? compact(serialized, save) : undefined
+        if (handled === undefined && !tryCompactWorkspace(serialized, save)) throw error
+        if (handled === false) throw error
       }
     } catch (error) {
       onError(error)

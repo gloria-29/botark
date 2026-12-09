@@ -17,9 +17,9 @@ import {
   nameOrPlatformDefault, newCueBotName, PROXY_POOL_PLATFORMS, proxyPoolArgsForAccounts, syncedCueBotName, uniqueGroupName
 } from './botNaming'
 import {
-  ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, createSafeStorage, deliveryAfterError,
-  formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS, SEND_STILL_PENDING_TEXT,
-  SEND_TIMEOUT_TEXT, SendTimeoutError, toPersistedMessages, withTimeout
+  ATTACHMENTS_LOST_TEXT, clearNoReplyFlag, createDeliveryAttempts, createSafeStorage, createWorkspaceSerializer,
+  deliveryAfterError, formatDeliveryError, hasLostAttachments, sanitizePersisted, SEND_HARD_TIMEOUT_MS,
+  SEND_STILL_PENDING_TEXT, SEND_TIMEOUT_TEXT, SendTimeoutError, withTimeout
 } from './delivery'
 import {
   antigravityHistory, cueHistory, dotHistory, dsBotHistory, grokHistory, harkHistory, hermesHistory, mergeHydratedMessages,
@@ -61,8 +61,10 @@ function partializeWorkspace(state: BotHubState) {
 }
 
 type WorkspaceSnapshot = ReturnType<typeof partializeWorkspace>
+const workspaceSerializer = createWorkspaceSerializer()
 let lastWorkspace: WorkspaceSnapshot | undefined
 let warnedStorage = false
+let pendingWorkspaceValue: { state: WorkspaceSnapshot; version?: number } | undefined
 const workspaceBacking = createSafeStorage(
   () => (typeof localStorage === 'undefined' ? undefined : localStorage),
   (error) => {
@@ -71,7 +73,10 @@ const workspaceBacking = createSafeStorage(
     warnedStorage = true
     console.warn('[bothub] could not save workspace:', error instanceof Error ? error.name : 'error')
   },
-  { debounceMs: 350 }
+  {
+    debounceMs: 350,
+    compact: (rawJson, write) => pendingWorkspaceValue ? workspaceSerializer.compact(pendingWorkspaceValue, rawJson, write) : undefined
+  }
 )
 const workspaceStorage: PersistStorage<WorkspaceSnapshot> = {
   getItem(name) {
@@ -82,10 +87,8 @@ const workspaceStorage: PersistStorage<WorkspaceSnapshot> = {
     if (lastWorkspace && shallow(lastWorkspace, value.state)) return
     const state = value.state
     lastWorkspace = state
-    workspaceBacking.setItem(name, () => JSON.stringify({
-      ...value,
-      state: { ...state, messages: toPersistedMessages(state.messages) }
-    }))
+    pendingWorkspaceValue = value
+    workspaceBacking.setItem(name, () => workspaceSerializer.serialize(value))
   },
   removeItem(name) {
     lastWorkspace = undefined
@@ -337,15 +340,26 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   return rest
 }
 
+/** Active turns stream at the tail of the transcript, so scan backwards. */
+function findMessageIndex(list: ChatMessage[], messageId: string, accountId?: string): number {
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]!
+    if (m.id === messageId && (accountId === undefined || m.accountId === accountId)) return i
+  }
+  return -1
+}
+
 export const useBotStore = create<BotHubState>()(
   persist((set, get) => {
   const updateMessage = (botId: string, messageId: string, patch: Partial<ChatMessage>) =>
     set((state) => {
       const list = state.messages[botId]
-      if (!list?.some((m) => m.id === messageId)) return state
-      return {
-        messages: { ...state.messages, [botId]: list.map((m) => (m.id === messageId ? { ...m, ...patch } : m)) }
-      }
+      if (!list) return state
+      const idx = findMessageIndex(list, messageId)
+      if (idx < 0) return state
+      const next = list.slice()
+      next[idx] = { ...next[idx]!, ...patch }
+      return { messages: { ...state.messages, [botId]: next } }
     })
 
   const patchBot = (botId: string, patch: (bot: Bot) => Partial<Bot>) =>
@@ -1317,7 +1331,7 @@ export const useBotStore = create<BotHubState>()(
         if (!targetBot) return state
         const botId = targetBot.id
         const list = state.messages[botId] ?? []
-        const existingIdx = list.findIndex((m) => m.id === incoming.id && m.accountId === incoming.accountId)
+        const existingIdx = findMessageIndex(list, incoming.id, incoming.accountId)
         const prev = list[existingIdx]
         const authoritative = Boolean((incoming as { authoritative?: boolean }).authoritative)
         const message = mergeIncomingReply(prev, incoming, targetBot, authoritative)
@@ -1328,9 +1342,13 @@ export const useBotStore = create<BotHubState>()(
           return accounts === state.accounts ? state : { accounts }
         }
         finalizedReplies.add(message)
-        const nextList = existingIdx >= 0
-          ? list.map((m, i) => (i === existingIdx ? message : m))
-          : clearNoReplyFlag([...list, message], incoming.accountId)
+        let nextList: ChatMessage[]
+        if (existingIdx >= 0) {
+          nextList = list.slice()
+          nextList[existingIdx] = message
+        } else {
+          nextList = clearNoReplyFlag([...list, message], incoming.accountId)
+        }
         return withIncomingReply(state, targetBot, nextList, existingIdx < 0, accounts)
       }),
 
@@ -1340,7 +1358,7 @@ export const useBotStore = create<BotHubState>()(
         if (!targetBot) return state
         const botId = targetBot.id
         const list = state.messages[botId] ?? []
-        const existingIdx = list.findIndex((m) => m.id === messageId && m.accountId === accountId)
+        const existingIdx = findMessageIndex(list, messageId, accountId)
         const liveAccounts = applyAccountLive(state.accounts, accountId, 'busy', ['offline', 'error'])
         if (existingIdx >= 0) {
           const prevMsg = list[existingIdx]!
@@ -1453,14 +1471,11 @@ export const useBotStore = create<BotHubState>()(
     setMessageWidgets: (botId, messageId, widgets) =>
       set((state) => {
         const list = state.messages[botId] ?? []
-        const idx = list.findIndex((m) => m.id === messageId)
+        const idx = findMessageIndex(list, messageId)
         if (idx < 0) return state
-        return {
-          messages: {
-            ...state.messages,
-            [botId]: list.map((m, i) => (i === idx ? { ...m, widgets } : m))
-          }
-        }
+        const next = list.slice()
+        next[idx] = { ...next[idx]!, widgets }
+        return { messages: { ...state.messages, [botId]: next } }
       }),
 
     selectChatOption: async (botId, messageId, widgetId, selectedText, optionIndex) => {

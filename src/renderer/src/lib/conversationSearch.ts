@@ -6,6 +6,17 @@ export interface SearchableMessage {
   createdAt?: number
 }
 
+const lowerTextCache = new WeakMap<SearchableMessage, { text: string; lower: string }>()
+
+function lowercaseMessageText(message: SearchableMessage): string {
+  const text = message.text
+  const cached = lowerTextCache.get(message)
+  if (cached && cached.text === text) return cached.lower
+  const lower = text.toLowerCase()
+  lowerTextCache.set(message, { text, lower })
+  return lower
+}
+
 export function findMessageMatchIds(messages: readonly SearchableMessage[], query: string): string[] {
   const wanted = query.trim().toLowerCase()
   if (!wanted) return []
@@ -14,7 +25,7 @@ export function findMessageMatchIds(messages: readonly SearchableMessage[], quer
   const hits = []
   for (const message of messages) {
     timestamp = message.createdAt ?? timestamp
-    if (message.text.toLowerCase().includes(wanted)) hits.push({ id: message.id, timestamp })
+    if (lowercaseMessageText(message).includes(wanted)) hits.push({ id: message.id, timestamp })
   }
   return hits.sort((a, b) => a.timestamp - b.timestamp).map((hit) => hit.id)
 }

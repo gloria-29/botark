@@ -22,7 +22,7 @@ export function TranscriptSearchBar({ conversationId, messages, focusMessage }: 
   const [selected, setSelected] = useState<string>()
   const input = useRef<HTMLInputElement>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
-  const ids = useMemo(() => findMessageMatchIds(messages, query), [messages, query])
+  const ids = useMemo(() => (open ? findMessageMatchIds(messages, query) : []), [open, messages, query])
   const index = selected ? Math.max(0, ids.indexOf(selected)) : 0
   const current = ids[index]
 

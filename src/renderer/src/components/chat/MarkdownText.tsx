@@ -707,8 +707,13 @@ interface MarkdownBlockOptions {
   onLinkClick?: (href: string, label: string) => boolean
 }
 
-const BLOCK_CACHE_LIMIT = 400
-const blockCache = new Map<string, ReactNode[]>()
+const BLOCK_CACHE_GENERATION_LIMIT = 2048
+const BLOCK_CACHE_FLAG_BUCKETS = 32
+interface BlockCacheBucket {
+  current: Map<string, ReactNode[]>
+  previous: Map<string, ReactNode[]>
+}
+const blockCacheByFlags = new Map<string, BlockCacheBucket>()
 const handlerIds = new WeakMap<Function, number>()
 let nextHandlerId = 1
 
@@ -722,59 +727,133 @@ function handlerId(fn?: Function): number {
   return id
 }
 
-function cachedBlock(key: string, parse: () => ReactNode[]): ReactNode[] {
-  const hit = blockCache.get(key)
+function cachedBlock(flags: string, slice: string, parse: () => ReactNode[]): ReactNode[] {
+  let bucket = blockCacheByFlags.get(flags)
+  if (!bucket) {
+    bucket = { current: new Map(), previous: new Map() }
+    blockCacheByFlags.set(flags, bucket)
+    if (blockCacheByFlags.size > BLOCK_CACHE_FLAG_BUCKETS) {
+      blockCacheByFlags.delete(blockCacheByFlags.keys().next().value!)
+    }
+  }
+  const hit = bucket.current.get(slice) ?? bucket.previous.get(slice)
   if (hit) {
-    blockCache.delete(key)
-    blockCache.set(key, hit)
+    if (!bucket.current.has(slice)) bucket.current.set(slice, hit)
     return hit
   }
-  const nodes = parse()
-  blockCache.set(key, nodes)
-  if (blockCache.size > BLOCK_CACHE_LIMIT) {
-    blockCache.delete(blockCache.keys().next().value!)
+  if (bucket.current.size >= BLOCK_CACHE_GENERATION_LIMIT) {
+    bucket.previous = bucket.current
+    bucket.current = new Map()
   }
+  const nodes = parse()
+  bucket.current.set(slice, nodes)
   return nodes
+}
+
+const CompletedMarkdownBlocks = memo(function CompletedMarkdownBlocks({ children }: { children?: ReactNode }) {
+  return createElement(Fragment, null, children)
+})
+
+interface MarkdownStreamCursor {
+  flags: string
+  text: string
+  completedPrefix: string
+  scanOffset: number
+  elements: ReactNode[]
+  completedElement?: ReactNode
+}
+
+const STREAM_CURSOR_LIMIT = 8
+const streamCursors: MarkdownStreamCursor[] = []
+
+function takeStreamCursor(text: string, flags: string): MarkdownStreamCursor | undefined {
+  for (let i = streamCursors.length - 1; i >= 0; i--) {
+    const cursor = streamCursors[i]!
+    if (cursor.flags === flags && cursor.scanOffset <= text.length && text.startsWith(cursor.completedPrefix)) {
+      streamCursors.splice(i, 1)
+      streamCursors.push(cursor)
+      return cursor
+    }
+  }
+  return undefined
+}
+
+function saveStreamCursor(cursor: MarkdownStreamCursor): void {
+  const existing = streamCursors.indexOf(cursor)
+  if (existing >= 0) streamCursors.splice(existing, 1)
+  streamCursors.push(cursor)
+  if (streamCursors.length > STREAM_CURSOR_LIMIT) streamCursors.shift()
 }
 
 /**
  * Blocks separated by a blank line outside a fenced code block never change
- * when more text is appended, so streaming only re-parses the trailing block.
+ * when more text is appended. Streaming appends resume scanning from the last
+ * completed block boundary instead of re-splitting the whole transcript.
  */
 export function renderMarkdownBlocks(text: string, options: MarkdownBlockOptions): ReactNode[] {
-  const cleaned = removeHatchWidgets(text).replace(/\r\n/g, '\n')
-  const lines = cleaned.split('\n')
   const flags = `${options.locale}|${handlerId(options.onFileLinkClick)}|${options.suppressWorkspaceImages ? 1 : 0}|${handlerId(options.onLinkClick)}`
-  const out: ReactNode[] = []
+  const hasCr = text.includes('\r')
+  const hasHatch = text.includes('[[hatch_widget:')
+  const raw = hasHatch ? removeHatchWidgets(text) : text
+  const cleaned = hasCr ? raw.replace(/\r\n/g, '\n') : raw
+  const cursor = !hasCr && !hasHatch ? takeStreamCursor(cleaned, flags) : undefined
+  const baseOffset = cursor?.scanOffset ?? 0
+  const prevElements = cursor?.elements ?? []
+  const tail = baseOffset > 0 ? cleaned.slice(baseOffset) : cleaned
+  const lines = tail.split('\n')
   let blockStart = 0
+  let lineOffset = 0
+  let lastCompletedEnd = 0
   let hasContent = false
   let inFence = false
-  let key = 0
+  let elements = prevElements
 
-  const append = (from: number, to: number, cacheable: boolean) => {
-    if (from >= to) return
-    const slice = lines.slice(from, to).join('\n')
-    const nodes = cacheable
-      ? cachedBlock(`${flags}|${slice}`, () => renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick))
-      : renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick)
-    out.push(createElement(Fragment, { key: key++ }, nodes))
-  }
+  const parse = (slice: string) => renderBlocks(slice, options.onFileLinkClick, options.suppressWorkspaceImages, options.onLinkClick)
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
+    const nextOffset = lineOffset + line.length + 1
     if (line.trimStart().startsWith('```')) inFence = !inFence
     if (!inFence && !line.trim()) {
       if (hasContent) {
-        append(blockStart, i, true)
-        blockStart = i + 1
+        const slice = tail.slice(blockStart, lineOffset)
+        const nodes = cachedBlock(flags, slice, () => parse(slice))
+        if (elements === prevElements) elements = prevElements.slice()
+        elements.push(createElement(CompletedMarkdownBlocks, { key: elements.length, children: nodes }))
+        blockStart = nextOffset
+        lastCompletedEnd = nextOffset
         hasContent = false
       }
     } else if (line.trim()) {
       hasContent = true
     }
+    lineOffset = nextOffset
   }
-  append(blockStart, lines.length, false)
-  return out
+
+  let completedElement = cursor?.completedElement
+  if (elements.length > 0 && (elements !== prevElements || !completedElement)) {
+    completedElement = createElement(CompletedMarkdownBlocks, { key: 'done', children: elements })
+  }
+
+  if (!hasCr && !hasHatch) {
+    const nextOffset = baseOffset + lastCompletedEnd
+    const nextCursor: MarkdownStreamCursor = cursor ?? { flags, text: cleaned, completedPrefix: '', scanOffset: 0, elements: [] }
+    nextCursor.text = cleaned
+    nextCursor.elements = elements
+    nextCursor.completedElement = completedElement
+    if (nextOffset > nextCursor.scanOffset) {
+      nextCursor.scanOffset = nextOffset
+      nextCursor.completedPrefix = cleaned.slice(0, nextOffset)
+    }
+    saveStreamCursor(nextCursor)
+  }
+
+  const hasTrailing = blockStart < tail.length || elements.length === 0 || lastCompletedEnd < tail.length
+  if (!hasTrailing) {
+    return [completedElement!]
+  }
+  const trailing = createElement(CompletedMarkdownBlocks, { key: 'tail', children: parse(tail.slice(blockStart)) })
+  return completedElement ? [completedElement, trailing] : [trailing]
 }
 
 export const MarkdownText = memo(function MarkdownText({

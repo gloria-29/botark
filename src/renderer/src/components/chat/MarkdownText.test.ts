@@ -64,6 +64,16 @@ it('renders every streaming prefix identically to a full parse of that prefix', 
   expect(full).toContain('blank line inside fence')
 })
 
+it('matches a cold full parse at every character boundary during streaming, including CRLF and hatch tags', () => {
+  const doc = `[[hatch_widget:secret]]\r\n\r\n# Heading\r\n\r\n\`\`\`ts\r\nconst x = 1\r\n\r\nconst y = 2\r\n\`\`\`\r\n\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\nTail **bold**`
+  for (let end = 1; end <= doc.length; end++) {
+    const prefix = doc.slice(0, end)
+    const streamed = renderToStaticMarkup(createElement('div', null, renderMarkdownBlocks(prefix, { locale: 'en' })))
+    const cold = renderToStaticMarkup(createElement('div', null, renderMarkdownBlocks(prefix, { locale: 'en', onFileLinkClick: () => {} })))
+    expect(streamed).toBe(cold)
+  }
+})
+
 it('keeps full-document HTML unchanged after rendering overlapping prefixes and sibling docs', () => {
   const baseline = renderToStaticMarkup(createElement('div', null, renderMarkdownBlocks(COMPLEX_MARKDOWN, { locale: 'en', onFileLinkClick: () => {} })))
   const chunks = COMPLEX_MARKDOWN.split('\n\n')

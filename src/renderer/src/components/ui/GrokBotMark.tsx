@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { ConnectionStatus } from '@adapters/types'
 import { cn } from '@/lib/cn'
 import {
@@ -132,7 +132,7 @@ export interface GrokBotMarkProps {
   className?: string
 }
 
-export function GrokBotMark({
+export const GrokBotMark = memo(function GrokBotMark({
   seed,
   shape: shapeProp,
   color: colorProp,
@@ -268,4 +268,4 @@ export function GrokBotMark({
       />
     </span>
   )
-}
+})

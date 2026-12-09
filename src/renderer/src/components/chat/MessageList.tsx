@@ -1,9 +1,9 @@
-import { Fragment, memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ChevronUp } from 'lucide-react'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { revealTranscriptRow } from '@/lib/transcriptFocus'
 import { cn } from '@/lib/cn'
-import { formatDayLabel, isSameDay } from '@/lib/format'
+import { formatDayLabel } from '@/lib/format'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { MessageBubble } from './MessageBubble'
 import { TypingIndicator } from './TypingIndicator'
@@ -36,16 +36,92 @@ export function focusChatMessage(botId: string, messageId: string): void {
   window.dispatchEvent(new Event(FOCUS_MESSAGE_EVENT))
 }
 
-function sameRun(a: ChatMessage | undefined, b: ChatMessage | undefined): boolean {
+interface RunMeta {
+  role: ChatMessage['role']
+  accountId: string
+  createdAt: number
+  dayStart: number
+}
+
+function sameRun(a: RunMeta | undefined, b: RunMeta | undefined): boolean {
   return (
     !!a &&
     !!b &&
     a.role === b.role &&
     a.accountId === b.accountId &&
     Math.abs(b.createdAt - a.createdAt) < RUN_GAP_MS &&
-    isSameDay(a.createdAt, b.createdAt)
+    a.dayStart === b.dayStart
   )
 }
+
+interface TranscriptRowProps {
+  bot: Bot
+  message: ChatMessage
+  meta: RunMeta
+  prev?: RunMeta
+  next?: RunMeta
+  dayLabel?: string
+  accountLabel?: string
+  onRetry: (messageId: string) => void
+}
+
+const TranscriptRow = memo(function TranscriptRow({
+  bot,
+  message,
+  meta,
+  prev,
+  next,
+  dayLabel,
+  accountLabel,
+  onRetry
+}: TranscriptRowProps) {
+  const isFirstInRun = !sameRun(prev, meta)
+  const isLastInRun = !sameRun(meta, next)
+  const isBot = message.role === 'bot'
+
+  return (
+    <>
+      {dayLabel !== undefined && (
+        <li className="my-5 flex items-center justify-center gap-3 text-caption text-ink-muted first:mt-0" role="separator">
+          {dayLabel}
+        </li>
+      )}
+      <li
+        data-message-id={message.id}
+        tabIndex={-1}
+        className={cn('group/msg rounded-lg focus-visible:outline-2 focus-visible:outline-accent-600', isFirstInRun && dayLabel === undefined ? 'mt-3' : 'mt-1')}
+      >
+        <div className="flex items-start gap-2.5">
+          {isBot && (
+            <span className="mt-0.5 w-7 shrink-0">
+              {isFirstInRun && (
+                <BotAvatar
+                  emoji={bot.emoji}
+                  seed={bot.id}
+                  avatar={bot.avatar}
+                  avatarShape={bot.avatarShape}
+                  avatarColor={bot.avatarColor}
+                  platformId={bot.platformId}
+                  size="sm"
+                />
+              )}
+            </span>
+          )}
+          <div className="min-w-0 flex-1">
+            <MessageBubble
+              bot={bot}
+              message={message}
+              isFirstInRun={isFirstInRun}
+              isLastInRun={isLastInRun}
+              accountLabel={accountLabel}
+              onRetry={onRetry}
+            />
+          </div>
+        </div>
+      </li>
+    </>
+  )
+})
 
 export const MessageList = memo(function MessageList(props: MessageListProps) {
   const { bot } = props
@@ -75,6 +151,8 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
   const focusCount = focusIndex < 0 ? 0 : messages.length - focusIndex
   const hiddenCount = Math.max(0, messages.length - Math.max(visibleCount, focusCount))
   const visibleMessages = useMemo(() => messages.slice(hiddenCount), [messages, hiddenCount])
+  const runMetaById = useRef(new Map<string, RunMeta>())
+  const dayStartCache = useRef(new Map<number, number>())
   const previous = useRef({ lastMessage, count: messages.length })
   const unseenLabel = plural(t, unseen, 'New message', '{n} new messages')
 
@@ -157,6 +235,28 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
     setFocusMessageId(undefined)
   }, [focusMessageId, focusCount])
 
+  const metaFor = (m: ChatMessage | undefined): RunMeta | undefined => {
+    if (!m) return undefined
+    const metas = runMetaById.current
+    const days = dayStartCache.current
+    if (metas.size > messages.length * 2 + 200) metas.clear()
+    if (days.size > 512) days.clear()
+    const cached = metas.get(m.id)
+    if (cached && cached.role === m.role && cached.accountId === m.accountId && cached.createdAt === m.createdAt) {
+      return cached
+    }
+    let dayStart = days.get(m.createdAt)
+    if (dayStart === undefined) {
+      const d = new Date(m.createdAt)
+      d.setHours(0, 0, 0, 0)
+      dayStart = d.getTime()
+      days.set(m.createdAt, dayStart)
+    }
+    const nextMeta: RunMeta = { role: m.role, accountId: m.accountId, createdAt: m.createdAt, dayStart }
+    metas.set(m.id, nextMeta)
+    return nextMeta
+  }
+
   const loadEarlier = () => {
     const view = scrollRef.current
     const firstMessage = transcriptRef.current?.querySelector<HTMLElement>('[data-message-id]')
@@ -199,53 +299,23 @@ function Transcript({ bot, messages, accounts, typing, onRetry }: MessageListPro
             </li>
           )}
           {visibleMessages.map((message, index) => {
-            const prev = visibleMessages[index - 1]
-            const next = visibleMessages[index + 1]
-            const newDay = !prev || !isSameDay(prev.createdAt, message.createdAt)
-            const isFirstInRun = !sameRun(prev, message)
-            const isLastInRun = !sameRun(message, next)
-            const isBot = message.role === 'bot'
+            const currentMeta = metaFor(message)!
+            const prevMeta = metaFor(visibleMessages[index - 1])
+            const nextMeta = metaFor(visibleMessages[index + 1])
+            const newDay = !prevMeta || prevMeta.dayStart !== currentMeta.dayStart
 
             return (
-              <Fragment key={message.id}>
-                {newDay && (
-                  <li className="my-5 flex items-center justify-center gap-3 text-caption text-ink-muted first:mt-0" role="separator">
-                    {formatDayLabel(message.createdAt)}
-                  </li>
-                )}
-                <li
-                  data-message-id={message.id}
-                  tabIndex={-1}
-                  className={cn('group/msg rounded-lg focus-visible:outline-2 focus-visible:outline-accent-600', isFirstInRun && !newDay ? 'mt-3' : 'mt-1')}
-                >
-                  <div className="flex items-start gap-2.5">
-                    {isBot && (
-                      <span className="mt-0.5 w-7 shrink-0">
-                        {isFirstInRun && (
-                          <BotAvatar
-                            emoji={bot.emoji}
-                            seed={bot.id}
-                            avatar={bot.avatar}
-                            avatarShape={bot.avatarShape}
-                            avatarColor={bot.avatarColor}
-                            platformId={bot.platformId}
-                            size="sm"
-                          />
-                        )}
-                      </span>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <MessageBubble
-                        message={message}
-                        isFirstInRun={isFirstInRun}
-                        isLastInRun={isLastInRun}
-                        accountLabel={showAccount ? accountNames.get(message.accountId) : undefined}
-                        onRetry={onRetry}
-                      />
-                    </div>
-                  </div>
-                </li>
-              </Fragment>
+              <TranscriptRow
+                key={message.id}
+                bot={bot}
+                message={message}
+                meta={currentMeta}
+                prev={prevMeta}
+                next={nextMeta}
+                dayLabel={newDay ? formatDayLabel(message.createdAt) : undefined}
+                accountLabel={showAccount ? accountNames.get(message.accountId) : undefined}
+                onRetry={onRetry}
+              />
             )
           })}
           {typing && (

@@ -6,6 +6,7 @@ import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } from '@/components/ui/Menu'
 import { cn } from '@/lib/cn'
+import { previewTextSnippet } from '@/lib/format'
 import { useBotStore } from '@/store/botStore'
 import type { Bot, BotActivity, ChatMessage } from '@/types'
 import { t } from '@/lib/i18n'
@@ -31,6 +32,8 @@ function activityPhrase(activity: BotActivity | undefined): string {
   return ''
 }
 
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+
 function formatShortTime(ts?: number): string {
   if (!ts) return ''
   const diff = Date.now() - ts
@@ -41,7 +44,7 @@ function formatShortTime(ts?: number): string {
   if (h < 24) return `${h}h`
   const d = Math.floor(h / 24)
   if (d < 7) return `${d}d`
-  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return shortDateFormatter.format(ts)
 }
 
 /** One line under the name: live activity, else latest message. */
@@ -54,7 +57,7 @@ function previewText(
   if (live) return live
   if (typing) return t('Typing…')
   if (!last) return ''
-  const text = last.text.replace(/\s+/g, ' ').trim()
+  const text = previewTextSnippet(last.text)
   const body =
     text ||
     (last.attachments?.length ? `📎 ${last.attachments[0]!.name}` : '') ||

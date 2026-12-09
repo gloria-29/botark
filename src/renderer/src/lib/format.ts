@@ -58,6 +58,25 @@ export function formatBytes(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`
 }
 
+/**
+ * Collapse whitespace for a single-line truncated preview without scanning a
+ * whole long streaming reply: stops once `maxLength` visible characters exist.
+ */
+export function previewTextSnippet(raw: string, maxLength = 200): string {
+  const trimmed = raw.trimStart()
+  if (!trimmed) return ''
+  if (trimmed.length <= maxLength && !/[^\S ]|\s{2,}|\s$/.test(trimmed)) return trimmed
+  let offset = 0
+  let collapsed = ''
+  while (true) {
+    const end = Math.min(trimmed.length, offset + maxLength * 4)
+    collapsed = trimmed.slice(0, end).replace(/\s+/g, ' ')
+    if (collapsed.length >= maxLength || end === trimmed.length) break
+    offset = end
+  }
+  return (collapsed.length > maxLength ? collapsed.slice(0, maxLength) : collapsed).trimEnd()
+}
+
 export function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean)
   const letters = parts.length > 1 ? parts[0]![0]! + parts[parts.length - 1]![0]! : (parts[0] ?? '?').slice(0, 2)

@@ -1,0 +1,234 @@
+import { flushSync } from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { MessageList } from '@/components/chat/MessageList'
+import { MarkdownText } from '@/components/chat/MarkdownText'
+import { BotListItem } from '@/components/sidebar/BotListItem'
+import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
+import type { Bot, BotAccount, ChatMessage } from '@/types'
+
+function buildMarkdownReport(sections: number): string {
+  const parts: string[] = []
+  for (let i = 0; i < sections; i++) {
+    parts.push(
+      `## Section ${i}: Architecture & Protocol Review`,
+      '',
+      `This paragraph reviews **adapter ${i}** with \`inlineCode(${i})\`, a [reference](https://example.com/doc/${i}), and ~~deprecated~~ notes.`,
+      '',
+      `- [x] Verify envelope framing for session ${i}`,
+      `- [ ] Check reconnect backoff and timeout handling`,
+      `- Stream chunk ordering & idempotency key ${i}`,
+      '',
+      '| Platform | Status | Latency |',
+      '| :--- | :--- | ---: |',
+      `| Grok Bot | online | ${12 + i} ms |`,
+      `| Hermes | streaming | ${20 + i} ms |`,
+      '',
+      '```ts',
+      `export function checkSession${i}(id: string): boolean {`,
+      `  return id.length > 0 && id.startsWith('sess_')`,
+      `}`,
+      '```',
+      ''
+    )
+  }
+  return parts.join('\n')
+}
+
+function buildTranscript(botId: string, accountId: string, count: number): ChatMessage[] {
+  const base = 1_760_000_000_000
+  const section = buildMarkdownReport(2)
+  const out: ChatMessage[] = []
+  for (let i = 0; i < count; i++) {
+    const isUser = i % 2 === 0
+    out.push({
+      id: `msg_${i}`,
+      botId,
+      accountId,
+      role: isUser ? 'user' : 'bot',
+      text: isUser
+        ? `Question ${i}: please review adapter ${i} and summarize protocol tradeoffs.`
+        : `### Analysis ${i}\n\n${section}`,
+      createdAt: base + i * 60_000,
+      ...(isUser ? { delivery: 'sent' as const } : {})
+    })
+  }
+  return out
+}
+
+const bot: Bot = {
+  id: 'bot_client',
+  name: 'Client Bot',
+  emoji: '🤖',
+  description: '',
+  platformId: 'hermes',
+  groupId: 'grp_1',
+  accountIds: ['acc_client'],
+  activeAccountId: 'acc_client',
+  activeSessionId: 'sess_1',
+  memory: [],
+  notes: '',
+  createdAt: 1_760_000_000_000,
+  unread: 0
+}
+const account: BotAccount = { id: 'acc_client', platformId: 'hermes', displayName: 'acc_client', status: 'busy' }
+const onRetry = () => {}
+
+function mountHost(): { host: HTMLDivElement; dispose: () => void } {
+  const host = document.createElement('div')
+  document.body.appendChild(host)
+  return {
+    host,
+    dispose: () => host.remove()
+  }
+}
+
+function benchMessageList(steps: number): { ms: number; textLength: number } {
+  const base = buildTranscript(bot.id, account.id, 500)
+  const reply = buildMarkdownReport(20)
+  const slices = Array.from({ length: steps }, (_, i) => reply.slice(0, Math.ceil((reply.length * (i + 1)) / steps)))
+  let messages: ChatMessage[] = [
+    ...base,
+    { id: 'msg_live', botId: bot.id, accountId: account.id, role: 'bot', text: '', createdAt: base[base.length - 1]!.createdAt + 60_000 }
+  ]
+  const { host, dispose } = mountHost()
+  const root = createRoot(host)
+  try {
+    flushSync(() => {
+      root.render(<MessageList bot={bot} messages={messages} accounts={[account]} typing onRetry={onRetry} />)
+    })
+    const start = performance.now()
+    for (let i = 0; i < steps; i++) {
+      const next = messages.slice()
+      next[next.length - 1] = { ...next[next.length - 1]!, text: slices[i]! }
+      messages = next
+      flushSync(() => {
+        root.render(<MessageList bot={bot} messages={messages} accounts={[account]} typing onRetry={onRetry} />)
+      })
+    }
+    const ms = performance.now() - start
+    const textLength = host.textContent?.length ?? 0
+    flushSync(() => root.unmount())
+    return { ms, textLength }
+  } finally {
+    dispose()
+  }
+}
+
+function benchMarkdown(steps: number): { ms: number; textLength: number } {
+  const full = buildMarkdownReport(60)
+  const slices = Array.from({ length: steps }, (_, i) => full.slice(0, Math.ceil((full.length * (i + 1)) / steps)))
+  const { host, dispose } = mountHost()
+  const root = createRoot(host)
+  try {
+    flushSync(() => root.render(<MarkdownText text="" />))
+    const start = performance.now()
+    for (let i = 0; i < steps; i++) {
+      const slice = slices[i]!
+      flushSync(() => root.render(<MarkdownText text={slice} />))
+    }
+    const ms = performance.now() - start
+    const textLength = host.textContent?.length ?? 0
+    flushSync(() => root.unmount())
+    return { ms, textLength }
+  } finally {
+    dispose()
+  }
+}
+
+function benchChatWithSidebar(steps: number): { ms: number; textLength: number } {
+  const base = buildTranscript(bot.id, account.id, 500)
+  const reply = buildMarkdownReport(30)
+  const slices = Array.from({ length: steps }, (_, i) => reply.slice(0, Math.ceil((reply.length * (i + 1)) / steps)))
+  let messages: ChatMessage[] = [
+    ...base,
+    { id: 'msg_live', botId: bot.id, accountId: account.id, role: 'bot', text: '', createdAt: base[base.length - 1]!.createdAt + 60_000 }
+  ]
+  const { host, dispose } = mountHost()
+  const root = createRoot(host)
+  try {
+    const renderFrame = () => (
+      <>
+        <BotListItem bot={bot} status="busy" last={messages[messages.length - 1]} typing={false} selected onSelect={() => {}} />
+        <MessageList bot={bot} messages={messages} accounts={[account]} typing onRetry={onRetry} />
+      </>
+    )
+    flushSync(() => root.render(renderFrame()))
+    const start = performance.now()
+    for (let i = 0; i < steps; i++) {
+      const next = messages.slice()
+      next[next.length - 1] = { ...next[next.length - 1]!, text: slices[i]! }
+      messages = next
+      flushSync(() => root.render(renderFrame()))
+    }
+    const ms = performance.now() - start
+    const textLength = host.textContent?.length ?? 0
+    flushSync(() => root.unmount())
+    return { ms, textLength }
+  } finally {
+    dispose()
+  }
+}
+
+function benchWorkspacePersist(flushes: number): { ms: number; savedChars: number } {
+  const bots = Array.from({ length: 15 }, (_, i) => ({
+    ...bot,
+    id: `bot_persist_${i}`,
+    activeAccountId: `acc_persist_${i}`,
+    accountIds: [`acc_persist_${i}`]
+  }))
+  const accounts = Object.fromEntries(bots.map((b) => [b.activeAccountId, { ...account, id: b.activeAccountId }]))
+  const messages = Object.fromEntries(bots.map((b) => [b.id, buildTranscript(b.id, b.activeAccountId, 400)]))
+  const target = bots[0]!
+  const reply = buildMarkdownReport(10)
+  useBotStore.setState({ bots, accounts, messages, selectedBotId: target.id })
+  flushWorkspacePersistence()
+  const start = performance.now()
+  for (let i = 0; i < flushes; i++) {
+    useBotStore.getState().applyMessageDelta(
+      'msg_persist_live',
+      target.id,
+      target.activeAccountId,
+      reply.slice(0, Math.ceil((reply.length * (i + 1)) / flushes))
+    )
+    flushWorkspacePersistence()
+  }
+  const ms = performance.now() - start
+  const savedChars = localStorage.getItem('bothub-workspace-v1')?.length ?? 0
+  return { ms, savedChars }
+}
+
+async function runAll(rounds: number) {
+  const results: Record<string, number[]> = {}
+  const steps = 200
+  // Warmup pass so JIT and lazy caches reach steady state before measuring.
+  benchMessageList(20)
+  benchMarkdown(20)
+  benchChatWithSidebar(20)
+  benchWorkspacePersist(2)
+  for (let r = 0; r < rounds; r++) {
+    const ml = benchMessageList(steps)
+    const md = benchMarkdown(steps)
+    const chat = benchChatWithSidebar(steps)
+    const persist = benchWorkspacePersist(50)
+    if (!ml.textLength || !md.textLength || !chat.textLength || !persist.savedChars) throw new Error('empty render')
+    ;(results['client_messagelist_500msg_200deltas_ms'] ??= []).push(ml.ms)
+    ;(results['client_markdown_60section_200deltas_ms'] ??= []).push(md.ms)
+    ;(results['client_chat_with_sidebar_200deltas_ms'] ??= []).push(chat.ms)
+    ;(results['client_workspace_persist_15bots_50flushes_ms'] ??= []).push(persist.ms)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  }
+  const summary: Record<string, { medianMs: number; minMs: number; maxMs: number; runs: number }> = {}
+  for (const [metric, values] of Object.entries(results)) {
+    const sorted = [...values].sort((a, b) => a - b)
+    summary[metric] = {
+      medianMs: sorted[Math.floor(sorted.length / 2)]!,
+      minMs: sorted[0]!,
+      maxMs: sorted[sorted.length - 1]!,
+      runs: sorted.length
+    }
+  }
+  return summary
+}
+
+Object.assign(window, { __runClientBench: runAll })
+document.title = 'botark-client-bench-ready'
