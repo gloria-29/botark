@@ -169,6 +169,82 @@ data class SyncedApproval(
 )
 
 @Serializable
+data class SyncedRoomMember(
+    val botId: String,
+    val name: String,
+    /** Raw platform wire ID kept as String so unknown platforms never break snapshot decoding. */
+    val platformId: String? = null,
+    val role: String = "member",
+    val state: String = "idle",
+    val detail: String? = null
+) {
+    val platform: PlatformId?
+        get() = platformId?.let { id -> PlatformId.entries.firstOrNull { it.wireId == id } }
+    val isCoordinator: Boolean get() = role == "coordinator"
+}
+
+@Serializable
+data class SyncedRoomMessage(
+    val id: String,
+    val author: String,
+    val authorBotId: String? = null,
+    val text: String = "",
+    val createdAt: Double? = null,
+    val notice: Boolean? = null,
+    val final: Boolean? = null,
+    val handoffBotIds: List<String>? = null,
+    val media: List<SyncedMediaPart>? = null,
+    val delivery: String? = null,
+    val error: String? = null,
+    @Transient val isLocalRelayMessage: Boolean = false
+) {
+    val isUser: Boolean
+        get() = authorBotId == null && (author == "User" || author.startsWith("Slack "))
+}
+
+@Serializable
+data class SyncedRoomTask(
+    val id: String,
+    val assigneeBotId: String,
+    val assigneeName: String,
+    val prompt: String,
+    val assignedBy: String,
+    val state: String,
+    val updatedAt: Double? = null
+)
+
+@Serializable
+data class SyncedRoomTaskCounts(
+    val open: Int = 0,
+    val working: Int = 0,
+    val done: Int = 0,
+    val failed: Int = 0,
+    val total: Int = 0
+)
+
+@Serializable
+data class SyncedRoom(
+    val id: String,
+    val title: String,
+    val pinned: Boolean? = null,
+    val mode: String = "auto",
+    val coordinatorId: String? = null,
+    val goal: String = "",
+    val isFinal: Boolean = false,
+    val running: Boolean = false,
+    val speaker: String? = null,
+    val turn: Int? = null,
+    val turnLimit: Int = 6,
+    val error: String? = null,
+    val taskCounts: SyncedRoomTaskCounts = SyncedRoomTaskCounts(),
+    val members: List<SyncedRoomMember> = emptyList(),
+    val tasks: List<SyncedRoomTask> = emptyList(),
+    val messages: List<SyncedRoomMessage> = emptyList(),
+    val liveReply: SyncedRoomMessage? = null,
+    val updatedAtMs: Double = 0.0
+)
+
+@Serializable
 data class WorkspaceSnapshot(
     val version: Int = 1,
     val updatedAtMs: Double = 0.0,
@@ -178,7 +254,8 @@ data class WorkspaceSnapshot(
     val bots: List<SyncedBot> = emptyList(),
     val accounts: Map<String, SyncedAccount> = emptyMap(),
     val messages: Map<String, List<SyncedMessage>> = emptyMap(),
-    val approvals: Map<String, List<SyncedApproval>> = emptyMap()
+    val approvals: Map<String, List<SyncedApproval>> = emptyMap(),
+    val rooms: List<SyncedRoom> = emptyList()
 ) {
     companion object {
         val EMPTY = WorkspaceSnapshot()
@@ -195,11 +272,21 @@ data class WorkspaceSnapshot(
             val pending = current.messages[bot.id].orEmpty().filter { it.isLocalRelayMessage && it.id !in receivedIds }
             if (pending.isNotEmpty()) merged[bot.id] = received + pending
         }
-        return copy(messages = merged)
+        val previousRooms = current.rooms.associateBy { it.id }
+        val mergedRooms = rooms.map { room ->
+            val prev = previousRooms[room.id] ?: return@map room
+            val receivedIds = room.messages.mapTo(hashSetOf()) { it.id }
+            val pending = prev.messages.filter { it.isLocalRelayMessage && it.id !in receivedIds }
+            if (pending.isEmpty()) room else room.copy(messages = room.messages + pending)
+        }
+        return copy(messages = merged, rooms = mergedRooms)
     }
 
     internal fun withoutLocalRelayMessages() =
-        copy(messages = messages.mapValues { (_, list) -> list.filterNot { it.isLocalRelayMessage } })
+        copy(
+            messages = messages.mapValues { (_, list) -> list.filterNot { it.isLocalRelayMessage } },
+            rooms = rooms.map { room -> room.copy(messages = room.messages.filterNot { it.isLocalRelayMessage }) }
+        )
 }
 
 @Serializable

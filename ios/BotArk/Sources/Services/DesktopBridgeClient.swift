@@ -197,6 +197,46 @@ public actor DesktopBridgeClient {
         _ = try? await session.data(for: req)
     }
 
+    public func sendRoomMessage(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        text: String,
+        clientMessageId: String
+    ) async throws -> String? {
+        let pathSegment = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#%"))
+        let encodedRoom = roomId.addingPercentEncoding(withAllowedCharacters: pathSegment) ?? roomId
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms/\(encodedRoom)/send") else {
+            throw DesktopBridgeError.invalidResponse("Invalid URL")
+        }
+        struct SendPayload: Encodable {
+            let text: String
+            let clientMessageId: String
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONEncoder().encode(SendPayload(text: text, clientMessageId: clientMessageId))
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw DesktopBridgeError.invalidResponse("No status") }
+        if http.statusCode == 401 { throw DesktopBridgeError.unauthorized }
+        struct SendResponse: Decodable { let messageId: String?; let message: String? }
+        let payload = try? JSONDecoder().decode(SendResponse.self, from: data)
+        guard http.statusCode == 200 else {
+            throw DesktopBridgeError.serverError(payload?.message ?? String.localizedStringWithFormat(String(localized: "Sending failed (HTTP %lld)"), http.statusCode))
+        }
+        return payload?.messageId
+    }
+
+    public func stopRoom(desktop: PairedDesktopInfo, roomId: String) async {
+        let encodedRoom = roomId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? roomId
+        guard let url = URL(string: "http://\(desktop.activeHost):\(desktop.port)/api/mobile/v1/rooms/\(encodedRoom)/stop") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(desktop.deviceToken)", forHTTPHeaderField: "Authorization")
+        _ = try? await session.data(for: req)
+    }
+
     public func decideApproval(
         desktop: PairedDesktopInfo,
         accountId: String,

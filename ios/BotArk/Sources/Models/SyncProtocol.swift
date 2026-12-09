@@ -323,6 +323,194 @@ public struct SyncedApproval: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SyncedRoomMember: Codable, Identifiable, Equatable, Sendable {
+    public let botId: String
+    public let name: String
+    /// Raw platform wire ID kept as String so unknown platforms never break snapshot decoding.
+    public let platformId: String?
+    public let role: String
+    public let state: String
+    public let detail: String?
+
+    public var id: String { botId }
+    public var platform: PlatformId? { platformId.flatMap(PlatformId.init(rawValue:)) }
+    public var isCoordinator: Bool { role == "coordinator" }
+
+    public init(
+        botId: String,
+        name: String,
+        platformId: String? = nil,
+        role: String = "member",
+        state: String = "idle",
+        detail: String? = nil
+    ) {
+        self.botId = botId
+        self.name = name
+        self.platformId = platformId
+        self.role = role
+        self.state = state
+        self.detail = detail
+    }
+}
+
+public struct SyncedRoomMessage: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let author: String
+    public let authorBotId: String?
+    public var text: String
+    public let createdAt: Double?
+    public let notice: Bool?
+    public let final: Bool?
+    public let handoffBotIds: [String]?
+    public let media: [SyncedMediaPart]?
+    public var delivery: String?
+    public var error: String?
+    var isLocalRelayMessage = false
+
+    private enum CodingKeys: String, CodingKey {
+        case id, author, authorBotId, text, createdAt, notice, final, handoffBotIds, media, delivery, error
+    }
+
+    public var isUser: Bool {
+        authorBotId == nil && (author == "User" || author.hasPrefix("Slack "))
+    }
+
+    public init(
+        id: String,
+        author: String,
+        authorBotId: String? = nil,
+        text: String,
+        createdAt: Double? = nil,
+        notice: Bool? = nil,
+        final: Bool? = nil,
+        handoffBotIds: [String]? = nil,
+        media: [SyncedMediaPart]? = nil,
+        delivery: String? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.author = author
+        self.authorBotId = authorBotId
+        self.text = text
+        self.createdAt = createdAt
+        self.notice = notice
+        self.final = final
+        self.handoffBotIds = handoffBotIds
+        self.media = media
+        self.delivery = delivery
+        self.error = error
+    }
+}
+
+public struct SyncedRoomTask: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let assigneeBotId: String
+    public let assigneeName: String
+    public let prompt: String
+    public let assignedBy: String
+    public let state: String
+    public let updatedAt: Double?
+
+    public init(
+        id: String,
+        assigneeBotId: String,
+        assigneeName: String,
+        prompt: String,
+        assignedBy: String,
+        state: String,
+        updatedAt: Double? = nil
+    ) {
+        self.id = id
+        self.assigneeBotId = assigneeBotId
+        self.assigneeName = assigneeName
+        self.prompt = prompt
+        self.assignedBy = assignedBy
+        self.state = state
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct SyncedRoomTaskCounts: Codable, Equatable, Sendable {
+    public let open: Int
+    public let working: Int
+    public let done: Int
+    public let failed: Int
+    public let total: Int
+
+    public init(open: Int = 0, working: Int = 0, done: Int = 0, failed: Int = 0, total: Int = 0) {
+        self.open = open
+        self.working = working
+        self.done = done
+        self.failed = failed
+        self.total = total
+    }
+}
+
+public struct SyncedRoom: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let pinned: Bool?
+    public let mode: String
+    public let coordinatorId: String?
+    public let goal: String
+    public let isFinal: Bool
+    public let running: Bool
+    public let speaker: String?
+    public let turn: Int?
+    public let turnLimit: Int
+    public let error: String?
+    public let taskCounts: SyncedRoomTaskCounts
+    public let members: [SyncedRoomMember]
+    public let tasks: [SyncedRoomTask]
+    public var messages: [SyncedRoomMessage]
+    public let liveReply: SyncedRoomMessage?
+    public let updatedAtMs: Double
+
+    public init(
+        id: String,
+        title: String,
+        pinned: Bool? = nil,
+        mode: String = "auto",
+        coordinatorId: String? = nil,
+        goal: String = "",
+        isFinal: Bool = false,
+        running: Bool = false,
+        speaker: String? = nil,
+        turn: Int? = nil,
+        turnLimit: Int = 6,
+        error: String? = nil,
+        taskCounts: SyncedRoomTaskCounts = SyncedRoomTaskCounts(),
+        members: [SyncedRoomMember] = [],
+        tasks: [SyncedRoomTask] = [],
+        messages: [SyncedRoomMessage] = [],
+        liveReply: SyncedRoomMessage? = nil,
+        updatedAtMs: Double = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.pinned = pinned
+        self.mode = mode
+        self.coordinatorId = coordinatorId
+        self.goal = goal
+        self.isFinal = isFinal
+        self.running = running
+        self.speaker = speaker
+        self.turn = turn
+        self.turnLimit = turnLimit
+        self.error = error
+        self.taskCounts = taskCounts
+        self.members = members
+        self.tasks = tasks
+        self.messages = messages
+        self.liveReply = liveReply
+        self.updatedAtMs = updatedAtMs
+    }
+
+    public var displayText: String {
+        goal.isEmpty ? title : goal
+    }
+}
+
 public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var version: Int
     public var updatedAtMs: Double
@@ -333,6 +521,7 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
     public var accounts: [String: SyncedAccount]
     public var messages: [String: [SyncedMessage]]
     public var approvals: [String: [SyncedApproval]]
+    public var rooms: [SyncedRoom]?
 
     public static let empty = WorkspaceSnapshot(
         version: 1,
@@ -343,8 +532,11 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
         bots: [],
         accounts: [:],
         messages: [:],
-        approvals: [:]
+        approvals: [:],
+        rooms: []
     )
+
+    public var collaborationRooms: [SyncedRoom] { rooms ?? [] }
 
     mutating func carryLocalRelayMessages(from current: WorkspaceSnapshot) {
         for bot in bots {
@@ -357,11 +549,25 @@ public struct WorkspaceSnapshot: Codable, Equatable, Sendable {
             }
             if !pending.isEmpty { messages[bot.id, default: []].append(contentsOf: pending) }
         }
+        guard let currentRooms = current.rooms, var nextRooms = rooms else { return }
+        let currentById = Dictionary(uniqueKeysWithValues: currentRooms.map { ($0.id, $0) })
+        for idx in nextRooms.indices {
+            guard let previous = currentById[nextRooms[idx].id] else { continue }
+            let receivedIds = Set(nextRooms[idx].messages.map(\.id))
+            let pending = previous.messages.filter { $0.isLocalRelayMessage && !receivedIds.contains($0.id) }
+            if !pending.isEmpty { nextRooms[idx].messages.append(contentsOf: pending) }
+        }
+        rooms = nextRooms
     }
 
     var withoutLocalRelayMessages: WorkspaceSnapshot {
         var result = self
         result.messages = messages.mapValues { $0.filter { !$0.isLocalRelayMessage } }
+        result.rooms = rooms?.map { room in
+            var copy = room
+            copy.messages = room.messages.filter { !$0.isLocalRelayMessage }
+            return copy
+        }
         return result
     }
 }

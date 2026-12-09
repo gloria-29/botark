@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubble
+import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Icon
@@ -59,6 +60,8 @@ import com.qybaihe.botark.ui.screens.ApprovalsScreen
 import com.qybaihe.botark.ui.screens.BotListScreen
 import com.qybaihe.botark.ui.screens.ChatScreen
 import com.qybaihe.botark.ui.screens.QRScannerSheet
+import com.qybaihe.botark.ui.screens.RoomChatScreen
+import com.qybaihe.botark.ui.screens.RoomsScreen
 import com.qybaihe.botark.ui.screens.StandaloneWebScreen
 import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.theme.ArkColors
@@ -69,6 +72,7 @@ import com.qybaihe.botark.viewmodel.BotArkViewModel
 
 enum class MainTab(val label: String, val icon: ImageVector) {
     CHATS("对话", Icons.Rounded.ChatBubble),
+    ROOMS("协作群", Icons.Rounded.Groups),
     APPROVALS("审批", Icons.Rounded.VerifiedUser),
     SYNC("同步", Icons.Rounded.Sensors)
 }
@@ -147,6 +151,7 @@ private fun BotArkRoot(
 
     var currentTab by remember { mutableStateOf(initialTab) }
     var activeBotId by remember { mutableStateOf(initialOpenBotId) }
+    var activeRoomId by remember { mutableStateOf<String?>(null) }
     var showScanner by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
     var showAddPicker by remember { mutableStateOf(false) }
@@ -193,6 +198,14 @@ private fun BotArkRoot(
                     onDecideApproval = { item, dec -> viewModel.decideApproval(item, dec) }
                 )
             }
+        } else if (activeRoomId != null && currentTab == MainTab.ROOMS) {
+            RoomChatScreen(
+                state = state,
+                roomId = activeRoomId!!,
+                onBack = { activeRoomId = null },
+                onSend = { roomId, text -> viewModel.sendRoomMessage(roomId, text) },
+                onStop = { roomId -> viewModel.stopRoom(roomId) }
+            )
         } else {
             when (currentTab) {
                 MainTab.CHATS -> BotListScreen(
@@ -201,6 +214,12 @@ private fun BotArkRoot(
                     onOpenScanner = { showScanner = true },
                     onOpenAddPicker = { showAddPicker = true },
                     onPickPlatform = handlePickPlatform,
+                    onReconnect = { viewModel.reconnectDesktop() }
+                )
+                MainTab.ROOMS -> RoomsScreen(
+                    state = state,
+                    onOpenRoom = { activeRoomId = it },
+                    onOpenScanner = { showScanner = true },
                     onReconnect = { viewModel.reconnectDesktop() }
                 )
                 MainTab.APPROVALS -> ApprovalsScreen(
@@ -221,7 +240,7 @@ private fun BotArkRoot(
 
         // Signature Floating Obsidian Capsule Dock (smoothly hides inside Chat/Web for edge-to-edge immersion!)
         AnimatedVisibility(
-            visible = activeBotId == null,
+            visible = activeBotId == null && activeRoomId == null,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier
@@ -233,13 +252,14 @@ private fun BotArkRoot(
                 pendingApprovals = state.pendingApprovals.size,
                 onSelect = { tab ->
                     activeBotId = null
+                    activeRoomId = null
                     currentTab = tab
                 }
             )
         }
         SnackbarHost(
             hostState = commandSnackbar,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (activeBotId == null) 72.dp else 0.dp)
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = if (activeBotId == null && activeRoomId == null) 72.dp else 0.dp)
         )
     }
 

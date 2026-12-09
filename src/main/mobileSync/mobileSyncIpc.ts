@@ -7,6 +7,7 @@ import {
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileRelayCommand,
+  type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView,
@@ -42,7 +43,10 @@ function dispatchCommandToRenderer(command: MobileRelayCommand): void {
   win.webContents.send(MOBILE_SYNC_CHANNELS.command, command)
 }
 
-function dispatchSendToRenderer(command: MobileSendCommand): Promise<MobileSendResult> {
+function dispatchSendToRenderer(
+  channel: string,
+  command: MobileSendCommand | MobileRoomSendCommand
+): Promise<MobileSendResult> {
   const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && !w.webContents.isDestroyed())
   const unavailable = { ok: false, status: 503, message: 'Desktop renderer is unavailable' } as const
   if (!win) return Promise.resolve(unavailable)
@@ -62,7 +66,7 @@ function dispatchSendToRenderer(command: MobileSendCommand): Promise<MobileSendR
     pendingSends.set(id, { contents, finish })
     contents.once('destroyed', onDestroyed)
     try {
-      contents.send(MOBILE_SYNC_CHANNELS.sendCommand, id, command)
+      contents.send(channel, id, command)
     } catch {
       finish(unavailable)
     }
@@ -128,7 +132,8 @@ function ensureServer(): MobileSyncServer {
       appVersion: app.getVersion(),
       getDirectCredentials: collectDirectHermesCredentials,
       onCommand: dispatchCommandToRenderer,
-      onSendMessage: dispatchSendToRenderer,
+      onSendMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendCommand, command),
+      onSendRoomMessage: (command) => dispatchSendToRenderer(MOBILE_SYNC_CHANNELS.sendRoomCommand, command),
       refreshSnapshot: requestRendererSnapshot,
       onStateChange: broadcastState
     })

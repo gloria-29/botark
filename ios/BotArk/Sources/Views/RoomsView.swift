@@ -1,0 +1,988 @@
+import SwiftUI
+import UIKit
+
+enum RoomMentionAutocomplete {
+    static func activeQuery(in text: String) -> String? {
+        guard let lastAt = text.lastIndex(where: { $0 == "@" || $0 == "＠" }) else { return nil }
+        if lastAt > text.startIndex {
+            let prev = text[text.index(before: lastAt)]
+            if !prev.isWhitespace && !prev.isNewline { return nil }
+        }
+        let query = String(text[text.index(after: lastAt)...])
+        if query.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "@" || $0 == "＠" }) { return nil }
+        return query
+    }
+
+    static func matchingMembers(query: String?, members: [SyncedRoomMember]) -> [SyncedRoomMember] {
+        guard let query else { return [] }
+        let needle = query.lowercased()
+        if needle.isEmpty { return members }
+        return members.filter { $0.name.lowercased().contains(needle) }
+    }
+
+    static func insertingMention(member: SyncedRoomMember, into text: String) -> String {
+        guard activeQuery(in: text) != nil,
+              let lastAt = text.lastIndex(where: { $0 == "@" || $0 == "＠" }) else {
+            let separator = text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") ? "" : " "
+            return text + separator + "@\(member.name) "
+        }
+        return String(text[..<lastAt]) + "@\(member.name) "
+    }
+}
+
+struct RoomsView: View {
+    @Bindable var store: BotArkStore
+    let onOpenScanner: () -> Void
+    let onSelectRoom: (String) -> Void
+
+    private var rooms: [SyncedRoom] {
+        store.snapshot.collaborationRooms.sorted { lhs, rhs in
+            let lp = lhs.pinned == true
+            let rp = rhs.pinned == true
+            if lp != rp { return lp }
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ArkTheme.canvas.ignoresSafeArea()
+
+            LinearGradient(
+                colors: [ArkTheme.prismViolet.opacity(0.06), ArkTheme.prismBlue.opacity(0.03), .clear],
+                startPoint: .topTrailing,
+                endPoint: .bottomLeading
+            )
+            .frame(height: 220)
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Text(String(localized: "Rooms"))
+                        .font(ArkFont.bold(21))
+                        .tracking(-0.4)
+
+                    LivingPulseDot(
+                        color: store.connectionState.isBridgeConnected ? ArkTheme.emerald : .gray,
+                        size: 6,
+                        animated: store.connectionState.isBridgeConnected
+                    )
+
+                    Spacer()
+
+                    Button(action: onOpenScanner) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(ArkTheme.onInk)
+                            .frame(width: 34, height: 34)
+                            .background(ArkTheme.ink, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Scan to Pair"))
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+                if rooms.isEmpty {
+                    emptyState
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 10) {
+                            ForEach(rooms) { room in
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    onSelectRoom(room.id)
+                                } label: {
+                                    roomCard(room)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 92)
+                    }
+                    .refreshable {
+                        await store.reconnectDesktop()
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(ArkTheme.prismViolet.opacity(0.10))
+                    .frame(width: 72, height: 72)
+                Image(systemName: "person.3.sequence.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(ArkTheme.accent)
+            }
+            .padding(.top, 56)
+
+            Text(String(localized: "Continue Desktop Rooms Here"))
+                .font(ArkFont.bold(18))
+
+            Text(String(localized: "Create a collaboration room or turn on Administrator Dispatch in BotArk on your computer. Pair over Mobile Sync to see members, tasks and replies here."))
+                .font(ArkFont.regular(13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+
+            if store.pairedDesktop == nil {
+                Button(action: onOpenScanner) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "qrcode.viewfinder")
+                        Text(String(localized: "Scan to Pair"))
+                    }
+                    .font(ArkFont.semibold(13))
+                    .foregroundStyle(ArkTheme.onInk)
+                    .padding(.horizontal, 18)
+                    .frame(height: 40)
+                    .background(ArkTheme.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
+        }
+    }
+
+    private func roomCard(_ room: SyncedRoom) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 11) {
+                RoomAvatarCluster(members: room.members, size: 32)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        if room.pinned == true {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
+                        }
+                        Text(room.title)
+                            .font(ArkFont.semibold(14.5))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if room.updatedAtMs > 0 {
+                            Text(Self.formatShortTime(room.updatedAtMs))
+                                .font(ArkFont.mono(10))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        if room.coordinatorId != nil {
+                            roomBadge(String(localized: "Admin Dispatch"), color: ArkTheme.prismViolet)
+                        } else {
+                            roomBadge(
+                                room.mode == "manual"
+                                    ? String(localized: "Manual @")
+                                    : String(localized: "Auto"),
+                                color: .secondary
+                            )
+                        }
+                        Text(String.localizedStringWithFormat(String(localized: "%lld members"), room.members.count))
+                            .font(ArkFont.regular(11))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+
+            if room.running, let speaker = room.speaker {
+                HStack(spacing: 6) {
+                    LivingPulseDot(color: ArkTheme.accent, size: 5.5, animated: true)
+                    Text(
+                        room.turn != nil
+                            ? String.localizedStringWithFormat(String(localized: "%@ is replying · Turn %lld/%lld"), speaker, room.turn!, room.turnLimit)
+                            : String.localizedStringWithFormat(String(localized: "%@ is replying…"), speaker)
+                    )
+                    .font(ArkFont.medium(12))
+                    .foregroundStyle(ArkTheme.accent)
+                    .lineLimit(1)
+                }
+            } else {
+                Text(previewText(for: room))
+                    .font(ArkFont.regular(12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+
+            if room.taskCounts.total > 0 {
+                RoomTaskProgressBar(counts: room.taskCounts)
+            }
+        }
+        .padding(14)
+        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+        )
+        .shadow(color: ArkTheme.cardShadow, radius: 10, y: 4)
+    }
+
+    private func roomBadge(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(ArkFont.semibold(10))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2.5)
+            .background(color.opacity(0.10), in: Capsule())
+    }
+
+    private func previewText(for room: SyncedRoom) -> String {
+        if let error = room.error, !error.isEmpty { return error }
+        if let last = room.messages.last, !last.text.isEmpty {
+            let clean = last.text
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "`", with: "")
+                .replacingOccurrences(of: "\n", with: " ")
+            return last.isUser ? clean : "\(last.author): \(clean)"
+        }
+        return room.displayText
+    }
+
+    static func formatShortTime(_ ms: Double) -> String {
+        let date = Date(timeIntervalSince1970: ms / 1000)
+        let fmt = DateFormatter()
+        fmt.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "MM/dd"
+        return fmt.string(from: date)
+    }
+}
+
+struct RoomChatView: View {
+    @Bindable var store: BotArkStore
+    let roomId: String
+    let onBack: () -> Void
+
+    @State private var draft = ""
+    @State private var showInspector = false
+    @State private var showTasks = false
+    @State private var sendError: String?
+
+    private var room: SyncedRoom? {
+        store.snapshot.collaborationRooms.first { $0.id == roomId }
+    }
+
+    private var mentionSuggestions: [SyncedRoomMember] {
+        guard let room else { return [] }
+        return RoomMentionAutocomplete.matchingMembers(
+            query: RoomMentionAutocomplete.activeQuery(in: draft),
+            members: room.members
+        )
+    }
+
+    var body: some View {
+        Group {
+            if let room {
+                roomCanvas(room)
+            } else {
+                VStack(spacing: 12) {
+                    Text(String(localized: "Room Removed"))
+                        .font(ArkFont.medium(14))
+                        .foregroundStyle(.secondary)
+                    Button(String(localized: "Back"), action: onBack)
+                        .font(ArkFont.semibold(13))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ArkTheme.canvas.ignoresSafeArea())
+            }
+        }
+        .sheet(isPresented: $showInspector) {
+            if let room {
+                RoomInspectorSheet(room: room) { member in
+                    showInspector = false
+                    draft = RoomMentionAutocomplete.insertingMention(member: member, into: draft)
+                }
+            }
+        }
+    }
+
+    private func roomCanvas(_ room: SyncedRoom) -> some View {
+        let canSend = store.canSendToRooms
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .background(ArkTheme.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "Back"))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(room.title)
+                        .font(ArkFont.semibold(14.5))
+                        .lineLimit(1)
+                    Text(headerSubtitle(for: room))
+                        .font(ArkFont.medium(10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if room.running {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        store.stopRoom(roomId: room.id)
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(ArkTheme.rose, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Stop Room"))
+                }
+
+                Button {
+                    showInspector = true
+                } label: {
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .background(ArkTheme.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "Members and Tasks"))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+
+            if !room.goal.isEmpty || room.taskCounts.total > 0 {
+                goalStrip(room)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+            }
+
+            if let error = room.error, !error.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                    Text(error)
+                        .font(ArkFont.medium(11))
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .foregroundStyle(ArkTheme.rose)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(room.members) { member in
+                        Button {
+                            draft = RoomMentionAutocomplete.insertingMention(member: member, into: draft)
+                        } label: {
+                            RoomMemberChip(member: member)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canSend)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 2)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        if room.messages.isEmpty {
+                            VStack(spacing: 8) {
+                                RoomAvatarCluster(members: room.members, size: 42)
+                                Text(room.title)
+                                    .font(ArkFont.semibold(15))
+                                Text(
+                                    room.mode == "manual"
+                                        ? String(localized: "Manual mode: @mention a member below to assign a task.")
+                                        : String(localized: "Send a brief to start the collaboration round.")
+                                )
+                                .font(ArkFont.regular(12))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                            }
+                            .padding(.top, 48)
+                        } else {
+                            ForEach(room.messages) { message in
+                                RoomMessageRow(message: message, members: room.members)
+                                    .id(message.id)
+                            }
+                        }
+
+                        if let live = room.liveReply, !live.text.isEmpty {
+                            RoomMessageRow(message: live, members: room.members)
+                                .id("live-reply")
+                        } else if room.running {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(
+                                    room.speaker != nil
+                                        ? String.localizedStringWithFormat(String(localized: "%@ is thinking…"), room.speaker!)
+                                        : String(localized: "Coordinating…")
+                                )
+                                .font(ArkFont.medium(12))
+                                .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 6)
+                            .id("room-typing")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: room.messages.count) { _, _ in scrollToBottom(proxy: proxy, room: room) }
+                .onChange(of: room.liveReply?.text) { _, _ in scrollToBottom(proxy: proxy, room: room) }
+                .onAppear { scrollToBottom(proxy: proxy, room: room) }
+            }
+
+            if let sendError, !sendError.isEmpty {
+                HStack {
+                    Text(sendError)
+                        .font(ArkFont.medium(11.5))
+                        .foregroundStyle(ArkTheme.rose)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 2)
+            }
+
+            if !mentionSuggestions.isEmpty && canSend {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(mentionSuggestions) { member in
+                            Button {
+                                draft = RoomMentionAutocomplete.insertingMention(member: member, into: draft)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    RoomMemberAvatar(member: member, size: 18)
+                                    Text(member.name)
+                                        .font(ArkFont.medium(12))
+                                        .foregroundStyle(.primary)
+                                    if member.isCoordinator {
+                                        Text(String(localized: "Admin"))
+                                            .font(ArkFont.semibold(9.5))
+                                            .foregroundStyle(ArkTheme.prismViolet)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(ArkTheme.surface, in: Capsule())
+                                .overlay(Capsule().strokeBorder(ArkTheme.accent.opacity(0.35), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                }
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                Button {
+                    let prefix = draft.isEmpty || draft.hasSuffix(" ") || draft.hasSuffix("\n") ? "" : " "
+                    draft += prefix + "@"
+                } label: {
+                    Image(systemName: "at")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .background(ArkTheme.subtleFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .padding(.leading, 5)
+                .padding(.vertical, 4)
+                .accessibilityLabel(String(localized: "Mention Member"))
+
+                TextField(
+                    canSend ? String(localized: "Message room · @ to mention…") : String(localized: "Offline · Read Only"),
+                    text: $draft,
+                    axis: .vertical
+                )
+                .font(ArkFont.regular(14))
+                .lineLimit(1...5)
+                .disabled(!canSend)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 9)
+
+                let ready = canSend && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button {
+                    let textToSend = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !textToSend.isEmpty else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    draft = ""
+                    sendError = nil
+                    Task {
+                        await store.sendRoomMessage(roomId: room.id, text: textToSend)
+                        if let err = store.lastError {
+                            sendError = err
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(ready ? ArkTheme.onInk : .secondary)
+                        .frame(width: 32, height: 32)
+                        .background(ready ? ArkTheme.ink : ArkTheme.subtleFill, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready)
+                .padding(4)
+            }
+            .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(ArkTheme.hairline, lineWidth: 0.9)
+            )
+            .shadow(color: ArkTheme.cardShadow, radius: 12, y: 4)
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+        }
+        .background(ArkTheme.canvas.ignoresSafeArea())
+    }
+
+    private func goalStrip(_ room: SyncedRoom) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    showTasks.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: room.isFinal ? "checkmark.seal.fill" : "target")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(room.isFinal ? ArkTheme.emerald : ArkTheme.accent)
+                    Text(room.goal.isEmpty ? room.title : room.goal)
+                        .font(ArkFont.medium(12))
+                        .foregroundStyle(.primary)
+                        .lineLimit(showTasks ? 4 : 1)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
+                    if room.taskCounts.total > 0 {
+                        Text("\(room.taskCounts.done)/\(room.taskCounts.total)")
+                            .font(ArkFont.mono(10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: showTasks ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if room.taskCounts.total > 0 {
+                RoomTaskProgressBar(counts: room.taskCounts)
+            }
+
+            if showTasks && !room.tasks.isEmpty {
+                Divider().overlay(ArkTheme.hairline)
+                ForEach(room.tasks.suffix(8)) { task in
+                    RoomTaskRow(task: task)
+                }
+            }
+        }
+        .padding(11)
+        .background(ArkTheme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+        )
+    }
+
+    private func headerSubtitle(for room: SyncedRoom) -> String {
+        if room.running, let turn = room.turn {
+            return String.localizedStringWithFormat(String(localized: "Turn %lld/%lld · %lld members"), turn, room.turnLimit, room.members.count)
+        }
+        if case .connected(let host, _) = store.connectionState {
+            return String.localizedStringWithFormat(String(localized: "%@ · %lld members"), host, room.members.count)
+        }
+        return String.localizedStringWithFormat(String(localized: "Offline · %lld members"), room.members.count)
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, room: SyncedRoom) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            if room.running {
+                proxy.scrollTo(room.liveReply != nil ? "live-reply" : "room-typing", anchor: .bottom)
+            } else if let lastId = room.messages.last?.id {
+                proxy.scrollTo(lastId, anchor: .bottom)
+            }
+        }
+    }
+}
+
+struct RoomAvatarCluster: View {
+    let members: [SyncedRoomMember]
+    var size: CGFloat = 32
+
+    var body: some View {
+        let shown = Array(members.prefix(3))
+        let width = shown.count <= 1 ? size : size + CGFloat(shown.count - 1) * (size * 0.55)
+        ZStack(alignment: .leading) {
+            if shown.isEmpty {
+                Image(systemName: "person.3.fill")
+                    .font(.system(size: size * 0.45))
+                    .foregroundStyle(.secondary)
+                    .frame(width: size, height: size)
+                    .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: size * 0.32, style: .continuous))
+            } else {
+                ForEach(Array(shown.enumerated()), id: \.element.id) { idx, member in
+                    RoomMemberAvatar(member: member, size: size)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                                .strokeBorder(ArkTheme.surface, lineWidth: 2)
+                        )
+                        .offset(x: CGFloat(idx) * (size * 0.55))
+                        .zIndex(Double(shown.count - idx))
+                }
+            }
+        }
+        .frame(width: width, height: size, alignment: .leading)
+    }
+}
+
+struct RoomMemberAvatar: View {
+    let member: SyncedRoomMember
+    var size: CGFloat = 32
+
+    var body: some View {
+        ZStack {
+            if let platform = member.platform {
+                LinearGradient(
+                    colors: [platform.brandColor.opacity(0.16), platform.brandColor.opacity(0.05)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                PlatformIconView(platform: platform, size: size * 0.62)
+            } else {
+                ArkTheme.subtleFill
+                Text(String(member.name.prefix(1)))
+                    .font(ArkFont.semibold(size * 0.46))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.32, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: size * 0.32, style: .continuous)
+                .strokeBorder(ArkTheme.hairline, lineWidth: 0.8)
+        )
+    }
+}
+
+struct RoomMemberChip: View {
+    let member: SyncedRoomMember
+
+    private var stateColor: Color {
+        switch member.state {
+        case "working": return ArkTheme.accent
+        case "waiting": return ArkTheme.amber
+        case "done": return ArkTheme.emerald
+        case "failed": return ArkTheme.rose
+        default: return .secondary.opacity(0.4)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(stateColor)
+                .frame(width: 6, height: 6)
+            Text(member.name)
+                .font(ArkFont.medium(11.5))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            if member.isCoordinator {
+                Image(systemName: "crown.fill")
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(ArkTheme.amber)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(ArkTheme.surface, in: Capsule())
+        .overlay(Capsule().strokeBorder(ArkTheme.hairline, lineWidth: 0.8))
+    }
+}
+
+struct RoomTaskProgressBar: View {
+    let counts: SyncedRoomTaskCounts
+
+    var body: some View {
+        HStack(spacing: 8) {
+            GeometryReader { geo in
+                let total = max(1, counts.total)
+                HStack(spacing: 2) {
+                    if counts.done > 0 {
+                        Capsule()
+                            .fill(ArkTheme.emerald)
+                            .frame(width: geo.size.width * CGFloat(counts.done) / CGFloat(total))
+                    }
+                    if counts.working > 0 {
+                        Capsule()
+                            .fill(ArkTheme.accent)
+                            .frame(width: geo.size.width * CGFloat(counts.working) / CGFloat(total))
+                    }
+                    if counts.failed > 0 {
+                        Capsule()
+                            .fill(ArkTheme.rose)
+                            .frame(width: geo.size.width * CGFloat(counts.failed) / CGFloat(total))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ArkTheme.subtleFill, in: Capsule())
+            }
+            .frame(height: 4)
+
+            Text(String.localizedStringWithFormat(String(localized: "%lld open · %lld done"), counts.open, counts.done))
+                .font(ArkFont.mono(9.5))
+                .foregroundStyle(.tertiary)
+                .fixedSize()
+        }
+    }
+}
+
+struct RoomTaskRow: View {
+    let task: SyncedRoomTask
+
+    private var icon: (String, Color) {
+        switch task.state {
+        case "working": return ("arrow.triangle.2.circlepath", ArkTheme.accent)
+        case "done": return ("checkmark.circle.fill", ArkTheme.emerald)
+        case "failed": return ("xmark.circle.fill", ArkTheme.rose)
+        default: return ("clock", .secondary)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon.0)
+                .font(.system(size: 11))
+                .foregroundStyle(icon.1)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(task.assigneeName)
+                    .font(ArkFont.semibold(11))
+                    .foregroundStyle(.primary)
+                Text(task.prompt)
+                    .font(ArkFont.regular(11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+        }
+    }
+}
+
+private struct RoomMessageRow: View {
+    let message: SyncedRoomMessage
+    let members: [SyncedRoomMember]
+
+    private var platform: PlatformId? {
+        guard let botId = message.authorBotId else { return nil }
+        return members.first { $0.botId == botId }?.platform
+    }
+
+    var body: some View {
+        if message.notice == true {
+            Text(message.text)
+                .font(ArkFont.regular(11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(ArkTheme.subtleFill, in: Capsule())
+                .frame(maxWidth: .infinity)
+        } else {
+            HStack(alignment: .top, spacing: 8) {
+                if message.isUser { Spacer(minLength: 44) }
+
+                if !message.isUser {
+                    if let authorId = message.authorBotId,
+                       let member = members.first(where: { $0.botId == authorId }) {
+                        RoomMemberAvatar(member: member, size: 28)
+                    } else {
+                        Image(systemName: "wrench.and.screwdriver.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .background(ArkTheme.subtleFill, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+
+                VStack(alignment: message.isUser ? .trailing : .leading, spacing: 5) {
+                    if !message.isUser {
+                        HStack(spacing: 6) {
+                            Text(message.author)
+                                .font(ArkFont.semibold(11.5))
+                                .foregroundStyle(.secondary)
+                            if let platform {
+                                PlatformBadgePill(platform: platform)
+                            }
+                            if message.final == true {
+                                Text(String(localized: "Final"))
+                                    .font(ArkFont.semibold(9.5))
+                                    .foregroundStyle(ArkTheme.emerald)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(ArkTheme.emerald.opacity(0.12), in: Capsule())
+                            }
+                        }
+                    }
+
+                    if let media = message.media, !media.isEmpty {
+                        ForEach(Array(media.enumerated()), id: \.offset) { _, part in
+                            if let img = BotAvatarView.decodeBase64Image(part.path) {
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: 220, maxHeight: 220)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            } else {
+                                Label(part.name ?? String(localized: "Attachment"), systemImage: "paperclip")
+                                    .font(ArkFont.regular(11))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if !message.text.isEmpty {
+                        let bubbleShape = UnevenRoundedRectangle(
+                            topLeadingRadius: 16,
+                            bottomLeadingRadius: message.isUser ? 16 : 5,
+                            bottomTrailingRadius: message.isUser ? 5 : 16,
+                            topTrailingRadius: 16,
+                            style: .continuous
+                        )
+                        markdownText(displayBody(message.text))
+                            .font(ArkFont.regular(13.5))
+                            .lineSpacing(3)
+                            .foregroundStyle(message.isUser ? ArkTheme.onInk : .primary)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(message.isUser ? ArkTheme.ink : ArkTheme.surface, in: bubbleShape)
+                            .overlay(
+                                bubbleShape.strokeBorder(
+                                    message.final == true ? ArkTheme.emerald.opacity(0.45) : (message.isUser ? .clear : ArkTheme.hairline),
+                                    lineWidth: 0.9
+                                )
+                            )
+                    }
+
+                    if let error = message.error, !error.isEmpty {
+                        Label(error, systemImage: "exclamationmark.circle.fill")
+                            .font(ArkFont.medium(11))
+                            .foregroundStyle(ArkTheme.rose)
+                    } else if message.isUser && message.delivery == "sending" {
+                        Text(String(localized: "Sending"))
+                            .font(ArkFont.mono(10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                if !message.isUser { Spacer(minLength: 28) }
+            }
+        }
+    }
+
+    private func displayBody(_ raw: String) -> String {
+        raw.replacingOccurrences(
+            of: #"^\s*\[FINAL\]\s*"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+    }
+
+    private func markdownText(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+}
+
+private struct RoomInspectorSheet: View {
+    let room: SyncedRoom
+    let onMention: (SyncedRoomMember) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(String(localized: "Members")) {
+                    ForEach(room.members) { member in
+                        HStack(spacing: 10) {
+                            RoomMemberAvatar(member: member, size: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(member.name)
+                                        .font(ArkFont.semibold(13.5))
+                                    if member.isCoordinator {
+                                        Text(String(localized: "Admin"))
+                                            .font(ArkFont.semibold(9.5))
+                                            .foregroundStyle(ArkTheme.prismViolet)
+                                    }
+                                }
+                                Text(member.detail ?? stateLabel(member.state))
+                                    .font(ArkFont.regular(11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(String(localized: "Mention")) {
+                                onMention(member)
+                            }
+                            .font(ArkFont.semibold(12))
+                        }
+                    }
+                }
+
+                if !room.tasks.isEmpty {
+                    Section(String(localized: "Tasks")) {
+                        ForEach(room.tasks) { task in
+                            RoomTaskRow(task: task)
+                                .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(room.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(String(localized: "Done")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func stateLabel(_ state: String) -> String {
+        switch state {
+        case "working": return String(localized: "Working")
+        case "waiting": return String(localized: "Queued")
+        case "done": return String(localized: "Done")
+        case "failed": return String(localized: "Failed")
+        default: return String(localized: "Idle")
+        }
+    }
+}

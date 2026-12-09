@@ -3,12 +3,14 @@ import UIKit
 
 enum BotArkTab: Hashable, CaseIterable {
     case chats
+    case rooms
     case approvals
     case sync
 
     var label: String {
         switch self {
         case .chats: return String(localized: "Chats")
+        case .rooms: return String(localized: "Rooms")
         case .approvals: return String(localized: "Approvals")
         case .sync: return String(localized: "Sync")
         }
@@ -17,6 +19,7 @@ enum BotArkTab: Hashable, CaseIterable {
     var icon: String {
         switch self {
         case .chats: return "bubble.left.and.bubble.right.fill"
+        case .rooms: return "person.3.fill"
         case .approvals: return "checkmark.shield.fill"
         case .sync: return "dot.radiowaves.left.and.right"
         }
@@ -27,6 +30,7 @@ struct RootTabView: View {
     @Bindable var store: BotArkStore
     @State private var selectedTab: BotArkTab = .chats
     @State private var activeChatBotId: String? = nil
+    @State private var activeRoomId: String? = nil
     @State private var showQRScanner = false
     @State private var showAddHermes = false
     @State private var showAddPicker = false
@@ -72,6 +76,17 @@ struct RootTabView: View {
                         )
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
+                } else if let roomId = activeRoomId, selectedTab == .rooms {
+                    RoomChatView(
+                        store: store,
+                        roomId: roomId,
+                        onBack: {
+                            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                activeRoomId = nil
+                            }
+                        }
+                    )
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 } else {
                     switch selectedTab {
                     case .chats:
@@ -84,6 +99,16 @@ struct RootTabView: View {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                                     activeChatBotId = botId
+                                }
+                            }
+                        )
+                    case .rooms:
+                        RoomsView(
+                            store: store,
+                            onOpenScanner: { showQRScanner = true },
+                            onSelectRoom: { roomId in
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                                    activeRoomId = roomId
                                 }
                             }
                         )
@@ -101,7 +126,7 @@ struct RootTabView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // Signature Floating Obsidian Capsule Dock (auto-hides smoothly in Chat/Web for pure immersion!)
-            if activeChatBotId == nil {
+            if activeChatBotId == nil && activeRoomId == nil {
                 floatingDock
                     .padding(.bottom, 10)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -159,6 +184,8 @@ struct RootTabView: View {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.78)) {
+                        activeChatBotId = nil
+                        activeRoomId = nil
                         selectedTab = tab
                     }
                 } label: {

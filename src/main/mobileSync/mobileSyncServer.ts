@@ -19,6 +19,7 @@ import {
   type DirectHermesCredential,
   type MobileBridgeLiveEvent,
   type MobileRelayCommand,
+  type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView,
@@ -80,6 +81,7 @@ export interface MobileSyncServerOptions {
   getDirectCredentials?: () => DirectHermesCredential[]
   onCommand?: (command: MobileRelayCommand) => void
   onSendMessage?: (command: MobileSendCommand) => Promise<MobileSendResult>
+  onSendRoomMessage?: (command: MobileRoomSendCommand) => Promise<MobileSendResult>
   sendAckTimeoutMs?: number
   heartbeatIntervalMs?: number
   refreshSnapshot?: () => Promise<void>
@@ -706,12 +708,16 @@ export class MobileSyncServer {
           sendJson(res, 400, { ok: false, message: 'Invalid client message ID' })
           return
         }
-        const result = await this.queueSend(device.deviceId, {
-          botId,
-          text,
-          clientMessageId: id ?? `mobile_${randomUUID()}`,
-          ...(attachments.length > 0 ? { attachments } : {})
-        })
+        const result = await this.queueSend(
+          device.deviceId,
+          {
+            botId,
+            text,
+            clientMessageId: id ?? `mobile_${randomUUID()}`,
+            ...(attachments.length > 0 ? { attachments } : {})
+          },
+          this.options.onSendMessage
+        )
         if (!result.ok) {
           sendJson(res, result.status, { ok: false, message: result.message })
         } else {
@@ -724,6 +730,53 @@ export class MobileSyncServer {
       if (method === 'POST' && stopMatch) {
         const botId = decodeURIComponent(stopMatch[1]!)
         this.options.onCommand?.({ kind: 'stopGeneration', botId })
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      const roomSendMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/send$/.exec(pathname)
+      if (method === 'POST' && roomSendMatch) {
+        const roomId = decodeURIComponent(roomSendMatch[1]!)
+        const body = await readJsonBody(req)
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        const text = typeof body['text'] === 'string' ? body['text'].trim() : ''
+        if (!text) {
+          sendJson(res, 400, { ok: false, message: 'Message text is required' })
+          return
+        }
+        const id = body['clientMessageId']
+        if (id !== undefined && (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))) {
+          sendJson(res, 400, { ok: false, message: 'Invalid client message ID' })
+          return
+        }
+        const result = await this.queueSend(
+          device.deviceId,
+          {
+            roomId,
+            text,
+            clientMessageId: id ?? `mobile_${randomUUID()}`
+          },
+          this.options.onSendRoomMessage
+        )
+        if (!result.ok) {
+          sendJson(res, result.status, { ok: false, message: result.message })
+        } else {
+          sendJson(res, 200, { ok: true, messageId: result.messageId, acceptedAt: Date.now() })
+        }
+        return
+      }
+
+      const roomStopMatch = /^\/api\/mobile\/v1\/rooms\/([^/]+)\/stop$/.exec(pathname)
+      if (method === 'POST' && roomStopMatch) {
+        const roomId = decodeURIComponent(roomStopMatch[1]!)
+        if (!this.devices.has(device.deviceId) || !this.server) {
+          sendJson(res, 401, { ok: false, message: '设备未授权或已被电脑端移除' })
+          return
+        }
+        this.options.onCommand?.({ kind: 'stopRoom', roomId })
         sendJson(res, 200, { ok: true })
         return
       }
@@ -777,25 +830,33 @@ export class MobileSyncServer {
     }
   }
 
-  private async queueSend(deviceId: string, command: MobileSendCommand): Promise<MobileSendResult> {
+  private async queueSend<T extends MobileSendCommand | MobileRoomSendCommand>(
+    deviceId: string,
+    command: T,
+    dispatch: ((command: T) => Promise<MobileSendResult>) | undefined
+  ): Promise<MobileSendResult> {
     const now = Date.now()
     for (const [id, entry] of this.sends) {
       if (entry.expiresAt <= now) this.sends.delete(id)
     }
     const key = JSON.stringify([deviceId, command.clientMessageId])
-    const attSig = (command.attachments ?? []).map((a) => [a.name, a.mimeType, sha256Hex(a.dataUrl)])
-    const fingerprint = sha256Hex(JSON.stringify([command.botId, command.text, attSig]))
+    const targetId = 'botId' in command ? `bot:${command.botId}` : `room:${command.roomId}`
+    const attSig = ('attachments' in command ? command.attachments ?? [] : []).map((a) => [
+      a.name,
+      a.mimeType,
+      sha256Hex(a.dataUrl)
+    ])
+    const fingerprint = sha256Hex(JSON.stringify([targetId, command.text, attSig]))
     const previous = this.sends.get(key)
     if (previous) {
       return previous.fingerprint === fingerprint
         ? this.waitForSendAcknowledgment(previous)
         : { ok: false, status: 409, message: 'Message ID is already in use' }
     }
-    if (!this.options.onSendMessage || this.sends.size >= MAX_SEND_RECORDS) {
+    if (!dispatch || this.sends.size >= MAX_SEND_RECORDS) {
       return { ok: false, status: 503, message: 'Desktop is unavailable' }
     }
 
-    const dispatch = this.options.onSendMessage
     const entry: PendingSend = { fingerprint, waiters: new Set(), expiresAt: Infinity }
     this.sends.set(key, entry)
     void Promise.resolve().then(() => dispatch(command)).catch(() => MOBILE_SEND_UNCONFIRMED).then((result) => {

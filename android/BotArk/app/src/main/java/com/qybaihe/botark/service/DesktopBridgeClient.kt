@@ -195,6 +195,22 @@ class DesktopBridgeClient internal constructor(private val client: OkHttpClient)
         postCommand(desktop, "bots", botId, "new-session", failure = "新建会话失败")
     }
 
+    suspend fun sendRoomMessage(
+        desktop: PairedDesktopInfo,
+        roomId: String,
+        text: String,
+        clientMessageId: String
+    ): String? {
+        val body = json.encodeToString(
+            SendMessageBody(text = text, clientMessageId = clientMessageId)
+        )
+        return postCommand(desktop, "rooms", roomId, "send", failure = "发送失败", body = body.toRequestBody(jsonMedia))?.messageId
+    }
+
+    suspend fun stopRoom(desktop: PairedDesktopInfo, roomId: String) {
+        postCommand(desktop, "rooms", roomId, "stop", failure = "停止协作失败")
+    }
+
     suspend fun decideApproval(
         desktop: PairedDesktopInfo,
         accountId: String,

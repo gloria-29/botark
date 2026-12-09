@@ -16,6 +16,7 @@ export const MOBILE_SYNC_CHANNELS = {
   stateChanged: 'bothub:mobile-sync:state-changed',
   command: 'bothub:mobile-sync:command',
   sendCommand: 'bothub:mobile-sync:send-command',
+  sendRoomCommand: 'bothub:mobile-sync:send-room-command',
   sendCommandResult: 'bothub:mobile-sync:send-command-result'
 } as const
 
@@ -62,6 +63,67 @@ export interface MobileSyncedMessage {
   media?: MuseMediaPartView[]
 }
 
+export interface MobileSyncedRoomMember {
+  botId: string
+  name: string
+  /** Omitted for platforms that v1 companion clients do not decode (e.g. gemini). */
+  platformId?: MobilePlatformId
+  role: 'coordinator' | 'member'
+  state: 'working' | 'waiting' | 'done' | 'failed' | 'idle'
+  detail?: string
+}
+
+export interface MobileSyncedRoomMessage {
+  id: string
+  author: string
+  authorBotId?: string
+  text: string
+  createdAt?: number
+  notice?: boolean
+  final?: boolean
+  handoffBotIds?: string[]
+  media?: MuseMediaPartView[]
+}
+
+export interface MobileSyncedRoomTask {
+  id: string
+  assigneeBotId: string
+  assigneeName: string
+  prompt: string
+  assignedBy: string
+  state: 'queued' | 'working' | 'done' | 'failed'
+  updatedAt?: number
+}
+
+export interface MobileSyncedRoomTaskCounts {
+  open: number
+  working: number
+  done: number
+  failed: number
+  total: number
+}
+
+export interface MobileSyncedRoom {
+  id: string
+  title: string
+  pinned?: boolean
+  mode: 'manual' | 'auto'
+  coordinatorId?: string
+  goal: string
+  isFinal: boolean
+  running: boolean
+  speaker?: string
+  turn?: number
+  turnLimit: number
+  error?: string
+  taskCounts: MobileSyncedRoomTaskCounts
+  members: MobileSyncedRoomMember[]
+  tasks: MobileSyncedRoomTask[]
+  messages: MobileSyncedRoomMessage[]
+  liveReply?: MobileSyncedRoomMessage
+  updatedAtMs: number
+}
+
 export interface MobileWorkspaceSnapshot {
   version: 1
   updatedAtMs: number
@@ -72,6 +134,7 @@ export interface MobileWorkspaceSnapshot {
   accounts: Record<string, MobileSyncedAccount>
   messages: Record<string, MobileSyncedMessage[]>
   approvals: Record<string, HermesApprovalView[]>
+  rooms?: MobileSyncedRoom[]
 }
 
 // Optional metadata used only on the existing desktop snapshot IPC channel.
@@ -164,6 +227,12 @@ export interface MobileSendCommand {
   attachments?: MobileOutboundAttachment[]
 }
 
+export interface MobileRoomSendCommand {
+  roomId: string
+  text: string
+  clientMessageId: string
+}
+
 export type MobileSendResult =
   | { ok: true; messageId: string }
   | { ok: false; status: 400 | 404 | 409 | 503; message: string }
@@ -176,6 +245,10 @@ export type MobileRelayCommand =
   | {
       kind: 'newSession'
       botId: string
+    }
+  | {
+      kind: 'stopRoom'
+      roomId: string
     }
   | {
       kind: 'decideApproval'

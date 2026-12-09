@@ -3,19 +3,28 @@ import { adapterRegistry } from '@adapters/registry'
 import type { AdapterEvent, AttachmentMeta, PlatformId } from '@adapters/types'
 import type { HermesApprovalView, MuseMediaPartView } from '@shared/ipc'
 import type {
+  MobilePlatformId,
+  MobileRoomSendCommand,
   MobileSendCommand,
   MobileSendResult,
   MobileSyncedAccount,
   MobileSyncedBot,
   MobileSyncedMessage,
+  MobileSyncedRoom,
+  MobileSyncedRoomMessage,
   MobileSyncStateView,
   MobileWorkspaceSnapshot,
   MobileWorkspaceSnapshotUpdate
 } from '@shared/mobileSync'
 import { getBridge } from '@/lib/bridge'
+import { isHumanRoomMessage, type CollabRoom } from '@/rooms/model'
+import { stopRoom, submitBrief, useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
+import { deriveRoomTasks } from '@/workspace/roomTasks'
 
 const MAX_MESSAGES_PER_BOT = 60
+const MAX_MESSAGES_PER_ROOM = 60
+const MAX_TASKS_PER_ROOM = 40
 const MAX_MEDIA_CACHE_ENTRIES = 512
 const MAX_MOBILE_IMAGE_BYTES = 6 * 1024 * 1024
 const MAX_MOBILE_VIDEO_BYTES = 8 * 1024 * 1024
@@ -157,6 +166,96 @@ function resolveMediaForMobile(
   return combined.length > 0 ? combined : undefined
 }
 
+const MOBILE_PLATFORM_IDS = new Set<string>([
+  'meta-muse',
+  'grok',
+  'hark',
+  'dot',
+  'hermes',
+  'antigravity',
+  'cue',
+  'ds-bot'
+])
+
+function toMobilePlatformId(platformId: PlatformId): MobilePlatformId | undefined {
+  return MOBILE_PLATFORM_IDS.has(platformId) ? (platformId as MobilePlatformId) : undefined
+}
+
+function mapRoomMessage(
+  message: CollabRoom['messages'][number],
+  onMediaResolved?: () => void
+): MobileSyncedRoomMessage {
+  const media = message.media?.length
+    ? resolveMediaForMobile(message.mediaSource?.accountId ?? '', message.media, undefined, onMediaResolved)
+    : undefined
+  return {
+    id: message.id,
+    author: message.author,
+    ...(message.authorBotId ? { authorBotId: message.authorBotId } : {}),
+    text: message.text,
+    ...(message.createdAt !== undefined ? { createdAt: message.createdAt } : {}),
+    ...(message.notice ? { notice: true } : {}),
+    ...(message.final ? { final: true } : {}),
+    ...(message.handoffBotIds?.length ? { handoffBotIds: message.handoffBotIds } : {}),
+    ...(media ? { media } : {})
+  }
+}
+
+function buildMobileRooms(onMediaResolved?: () => void): MobileSyncedRoom[] {
+  const roomState = useRooms.getState()
+  const botState = useBotStore.getState()
+  const onlineBotIds = new Set(
+    botState.bots
+      .filter((bot) => {
+        const status = botState.accounts[bot.activeAccountId]?.status
+        return status === 'online' || status === 'attention' || status === 'busy'
+      })
+      .map((bot) => bot.id)
+  )
+  return roomState.rooms.map((room) => {
+    const speaker = roomState.speakers[room.id]
+    const error = roomState.errors[room.id]
+    const turnProgress = roomState.turnProgress[room.id]
+    const liveReply = roomState.liveReplies[room.id]
+    const taskSnapshot = deriveRoomTasks(room, { speaker, error, onlineBotIds })
+    const lastMessage = room.messages.at(-1)
+    return {
+      id: room.id,
+      title: room.title,
+      ...(room.pinned ? { pinned: true } : {}),
+      mode: room.mode,
+      ...(room.coordinatorId ? { coordinatorId: room.coordinatorId } : {}),
+      goal: taskSnapshot.goal,
+      isFinal: taskSnapshot.isFinal,
+      running: Boolean(speaker || liveReply || turnProgress),
+      ...(speaker ? { speaker } : {}),
+      ...(turnProgress ? { turn: turnProgress.turn } : {}),
+      turnLimit: turnProgress?.limit ?? room.limit,
+      ...(error ? { error } : {}),
+      taskCounts: taskSnapshot.counts,
+      members: taskSnapshot.members.map((member) => {
+        const platformId = toMobilePlatformId(
+          room.members.find((m) => m.botId === member.botId)?.platform ??
+            botState.bots.find((b) => b.id === member.botId)?.platformId ??
+            'meta-muse'
+        )
+        return {
+          botId: member.botId,
+          name: member.name,
+          ...(platformId ? { platformId } : {}),
+          role: member.role,
+          state: member.state,
+          ...(member.detail ? { detail: member.detail } : {})
+        }
+      }),
+      tasks: taskSnapshot.tasks.slice(-MAX_TASKS_PER_ROOM),
+      messages: room.messages.slice(-MAX_MESSAGES_PER_ROOM).map((m) => mapRoomMessage(m, onMediaResolved)),
+      ...(liveReply ? { liveReply: mapRoomMessage(liveReply, onMediaResolved) } : {}),
+      updatedAtMs: lastMessage?.createdAt ?? room.createdAt ?? 0
+    }
+  })
+}
+
 function buildWorkspaceSnapshot(onMediaResolved?: () => void): MobileWorkspaceSnapshot {
   const s = useBotStore.getState()
   const accounts: Record<string, MobileSyncedAccount> = {}
@@ -223,7 +322,8 @@ function buildWorkspaceSnapshot(onMediaResolved?: () => void): MobileWorkspaceSn
     messages,
     approvals: Object.fromEntries(
       Object.entries(latestApprovals).filter(([accountId]) => Object.hasOwn(accounts, accountId))
-    )
+    ),
+    rooms: buildMobileRooms(onMediaResolved)
   }
 }
 
@@ -248,6 +348,24 @@ function queueCompanionMessage(command: MobileSendCommand): MobileSendResult {
     if (!matches) return { ok: false, status: 409, message: 'Message ID is already in use' }
   }
   return store.queueMobileMessage(command)
+}
+
+function queueCompanionRoomMessage(command: MobileRoomSendCommand): MobileSendResult {
+  const room = useRooms.getState().rooms.find((r) => r.id === command.roomId)
+  if (!room) return { ok: false, status: 404, message: 'Room no longer exists on the desktop' }
+  const text = command.text.trim()
+  if (!text) return { ok: false, status: 400, message: 'Message text is required' }
+  const existing = room.messages.find((m) => m.id === command.clientMessageId)
+  if (existing) {
+    return isHumanRoomMessage(existing) && existing.text === text
+      ? { ok: true, messageId: existing.id }
+      : { ok: false, status: 409, message: 'Message ID is already in use' }
+  }
+  if (room.members.length === 0) {
+    return { ok: false, status: 409, message: 'Room has no members on the desktop' }
+  }
+  void submitBrief(command.roomId, text, { author: 'User', messageId: command.clientMessageId })
+  return { ok: true, messageId: command.clientMessageId }
 }
 
 /**
@@ -294,6 +412,19 @@ export function startMobileSyncBridge(): () => void {
       state.messages !== prev.messages ||
       state.collapsedGroups !== prev.collapsedGroups ||
       state.selectedBotId !== prev.selectedBotId
+    ) {
+      scheduleSnapshotPush()
+    }
+  })
+
+  // Push when collaboration rooms, live speaker turns, streaming replies, or room errors change
+  const unsubRooms = useRooms.subscribe((state, prev) => {
+    if (
+      state.rooms !== prev.rooms ||
+      state.speakers !== prev.speakers ||
+      state.liveReplies !== prev.liveReplies ||
+      state.turnProgress !== prev.turnProgress ||
+      state.errors !== prev.errors
     ) {
       scheduleSnapshotPush()
     }
@@ -386,12 +517,16 @@ export function startMobileSyncBridge(): () => void {
   )
 
   const unsubscribeSend = mobileSync.onSendCommand(queueCompanionMessage)
+  const unsubscribeRoomSend = mobileSync.onSendRoomCommand?.(queueCompanionRoomMessage)
 
   // Execute the remaining commands sent from paired devices.
   const unsubCommands = mobileSync.onCommand((cmd) => {
     const store = useBotStore.getState()
     if (cmd.kind === 'stopGeneration') {
       void store.cancelGeneration(cmd.botId)
+    } else if (cmd.kind === 'stopRoom') {
+      stopRoom(cmd.roomId)
+      scheduleSnapshotPush()
     } else if (cmd.kind === 'newSession') {
       const bot = store.bots.find((b) => b.id === cmd.botId)
       if (!bot) return
@@ -454,7 +589,9 @@ export function startMobileSyncBridge(): () => void {
     disposed = true
     cancelSnapshotPush()
     unsubStore()
+    unsubRooms()
     unsubscribeSend()
+    unsubscribeRoomSend?.()
     unsubCommands()
     unsubState()
     for (const u of adapterUnsubs) u()

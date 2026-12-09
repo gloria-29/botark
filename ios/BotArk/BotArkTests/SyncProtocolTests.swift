@@ -134,4 +134,96 @@ final class SyncProtocolTests: XCTestCase {
         XCTAssertEqual(DirectHermesClient.normalizeBaseUrl("https://hermes.ts.net:8642/v1/"), "https://hermes.ts.net:8642")
         XCTAssertEqual(DirectHermesClient.normalizeBaseUrl("http://localhost:8642///"), "http://localhost:8642")
     }
+
+    func testDecodesCollaborationRoomsAndToleratesLegacySnapshotsAndUnknownPlatforms() throws {
+        let legacyJson = """
+        {"version":1,"updatedAtMs":1,"hostName":"Mac","selectedBotId":null,"groups":[],"bots":[],"accounts":{},"messages":{},"approvals":{}}
+        """
+        let legacy = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacy.collaborationRooms, [])
+
+        let roomJson = """
+        {
+          "version": 1,
+          "updatedAtMs": 100,
+          "hostName": "Mac",
+          "selectedBotId": null,
+          "groups": [],
+          "bots": [],
+          "accounts": {},
+          "messages": {},
+          "approvals": {},
+          "rooms": [{
+            "id": "room_1",
+            "title": "发布评审",
+            "pinned": true,
+            "mode": "auto",
+            "coordinatorId": "bot_grok",
+            "goal": "请审阅发布方案",
+            "isFinal": false,
+            "running": true,
+            "speaker": "Grok 研究员",
+            "turn": 2,
+            "turnLimit": 8,
+            "taskCounts": {"open": 1, "working": 1, "done": 1, "failed": 0, "total": 2},
+            "members": [
+              {"botId": "bot_grok", "name": "Grok 研究员", "platformId": "grok", "role": "coordinator", "state": "working"},
+              {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"}
+            ],
+            "tasks": [
+              {"id": "t1", "assigneeBotId": "bot_grok", "assigneeName": "Grok 研究员", "prompt": "审阅方案", "assignedBy": "User", "state": "working"}
+            ],
+            "messages": [
+              {"id": "m1", "author": "User", "text": "@Grok 研究员 请审阅发布方案", "createdAt": 50}
+            ],
+            "updatedAtMs": 50
+          }]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WorkspaceSnapshot.self, from: Data(roomJson.utf8))
+        let room = try XCTUnwrap(decoded.collaborationRooms.first)
+        XCTAssertEqual(room.title, "发布评审")
+        XCTAssertTrue(room.running)
+        XCTAssertEqual(room.taskCounts.working, 1)
+        XCTAssertEqual(room.members[0].platform, .grok)
+        XCTAssertEqual(room.members[1].platformId, "gemini")
+        XCTAssertNil(room.members[1].platform)
+        XCTAssertTrue(room.messages[0].isUser)
+    }
+
+    func testDesktopSnapshotReconcilesOptimisticRoomSendByID() {
+        var pending = SyncedRoomMessage(id: "room-client-1", author: "User", text: "@Grok 检查一下", delivery: "sending")
+        pending.isLocalRelayMessage = true
+        var current = WorkspaceSnapshot.empty
+        current.rooms = [SyncedRoom(id: "room_1", title: "评审", messages: [pending])]
+
+        var incoming = WorkspaceSnapshot.empty
+        incoming.rooms = [SyncedRoom(id: "room_1", title: "评审", messages: [])]
+        incoming.carryLocalRelayMessages(from: current)
+        XCTAssertEqual(incoming.collaborationRooms.first?.messages, [pending])
+        XCTAssertEqual(incoming.withoutLocalRelayMessages.collaborationRooms.first?.messages, [])
+
+        var confirmed = pending
+        confirmed.isLocalRelayMessage = false
+        confirmed.delivery = nil
+        incoming.rooms = [SyncedRoom(id: "room_1", title: "评审", messages: [confirmed])]
+        incoming.carryLocalRelayMessages(from: current)
+        XCTAssertEqual(incoming.collaborationRooms.first?.messages, [confirmed])
+    }
+
+    func testRoomMentionAutocomplete() {
+        let members = [
+            SyncedRoomMember(botId: "b1", name: "Grok 研究员", platformId: "grok", role: "coordinator"),
+            SyncedRoomMember(botId: "b2", name: "Muse 审阅", platformId: "meta-muse")
+        ]
+        XCTAssertNil(RoomMentionAutocomplete.activeQuery(in: "email@example.com"))
+        XCTAssertNil(RoomMentionAutocomplete.activeQuery(in: "你好 @Grok 研究员 请"))
+        XCTAssertEqual(RoomMentionAutocomplete.activeQuery(in: "请 @"), "")
+        XCTAssertEqual(RoomMentionAutocomplete.activeQuery(in: "请 @gr"), "gr")
+
+        let matches = RoomMentionAutocomplete.matchingMembers(query: "gr", members: members)
+        XCTAssertEqual(matches.map(\.botId), ["b1"])
+        let inserted = RoomMentionAutocomplete.insertingMention(member: members[0], into: "请 @gr")
+        XCTAssertEqual(inserted, "请 @Grok 研究员 ")
+    }
 }

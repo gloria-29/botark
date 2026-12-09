@@ -3,7 +3,15 @@ import { AntigravityAdapter } from '@adapters/antigravity/AntigravityAdapter'
 import { HermesAdapter } from '@adapters/hermes/HermesAdapter'
 import { adapterRegistry } from '@adapters/registry'
 import type { AdapterListener } from '@adapters/types'
-import type { MobileRelayCommand, MobileSendCommand, MobileSendResult, MobileSyncStateView, MobileWorkspaceSnapshotUpdate } from '@shared/mobileSync'
+import type {
+  MobileRelayCommand,
+  MobileRoomSendCommand,
+  MobileSendCommand,
+  MobileSendResult,
+  MobileSyncStateView,
+  MobileWorkspaceSnapshotUpdate
+} from '@shared/mobileSync'
+import { useRooms } from '@/rooms/roomStore'
 import { useBotStore } from '@/store/botStore'
 import { startMobileSyncBridge } from './mobileSyncBridge'
 
@@ -12,6 +20,7 @@ let onAdapterEvent: AdapterListener
 let onCommand: (command: MobileRelayCommand) => void
 let onStateChanged: (status: MobileSyncStateView) => void
 let onSendCommand: (command: MobileSendCommand) => MobileSendResult
+let onSendRoomCommand: (command: MobileRoomSendCommand) => MobileSendResult
 const accountId = 'snapshot-account'
 const approval = { id: 'approval', status: 'pending', title: 'Fixture approval' }
 const otherApproval = { id: 'other', status: 'pending', title: 'Other approval' }
@@ -36,6 +45,7 @@ beforeEach(() => {
     accounts: { [accountId]: { id: accountId, platformId: 'hermes', status: 'online', handle: '', displayName: 'Fixture' } },
     groups: [{ id: 'group', name: 'Fixture group' }], collapsedGroups: {}
   })
+  useRooms.setState({ rooms: [], speakers: {}, liveReplies: {}, turnProgress: {}, errors: {} })
   const unsubscribe = () => undefined
   vi.stubGlobal('window', { electron: { mobileSync: {
     pushSnapshot: snapshots,
@@ -43,6 +53,7 @@ beforeEach(() => {
     getState: async () => connected,
     onStateChanged: (listener: typeof onStateChanged) => { onStateChanged = listener; return unsubscribe },
     onSendCommand: (listener: typeof onSendCommand) => { onSendCommand = listener; return unsubscribe },
+    onSendRoomCommand: (listener: typeof onSendRoomCommand) => { onSendRoomCommand = listener; return unsubscribe },
     onCommand: (listener: typeof onCommand) => { onCommand = listener; return unsubscribe }
   } } })
   adapter = new HermesAdapter()
@@ -253,6 +264,111 @@ describe('mobile snapshots', () => {
     onStateChanged({ ...connected, snapshotRequestId: 'join' })
     await vi.advanceTimersByTimeAsync(750)
     expect(previewWorkspaceFile).not.toHaveBeenCalled()
+  })
+})
+
+describe('mobile collaboration rooms sync', () => {
+  function seedRoom() {
+    useBotStore.setState({
+      accounts: {
+        acc_grok: { id: 'acc_grok', platformId: 'grok', status: 'online', handle: '@grok', displayName: 'Grok' },
+        acc_gem: { id: 'acc_gem', platformId: 'gemini', status: 'online', handle: '@gem', displayName: 'Gemini' }
+      },
+      bots: [
+        {
+          id: 'bot_grok', name: 'Grok 研究员', emoji: '', description: '', platformId: 'grok', groupId: 'group',
+          accountIds: ['acc_grok'], activeAccountId: 'acc_grok', memory: [], notes: '', createdAt: 1, unread: 0
+        },
+        {
+          id: 'bot_gem', name: 'Gemini 审阅', emoji: '', description: '', platformId: 'gemini', groupId: 'group',
+          accountIds: ['acc_gem'], activeAccountId: 'acc_gem', memory: [], notes: '', createdAt: 1, unread: 0
+        }
+      ]
+    })
+    useRooms.setState({
+      rooms: [
+        {
+          id: 'room_1',
+          title: '发布方案评审',
+          pinned: true,
+          coordinatorId: 'bot_grok',
+          mode: 'auto',
+          limit: 8,
+          brief: '审阅发布方案',
+          createdAt: 10,
+          members: [
+            { botId: 'bot_grok', accountId: 'acc_grok', platform: 'grok', name: 'Grok 研究员', cursor: 0 },
+            { botId: 'bot_gem', accountId: 'acc_gem', platform: 'gemini', name: 'Gemini 审阅', cursor: 0 }
+          ],
+          messages: [
+            { id: 'm1', author: 'User', text: '@Grok 研究员 请检查发布清单', createdAt: 20 },
+            { id: 'm2', author: 'Grok 研究员', authorBotId: 'bot_grok', text: '[FINAL]\n清单已确认。', final: true, createdAt: 30 }
+          ],
+          finalId: 'm2'
+        }
+      ]
+    })
+  }
+
+  it('publishes rooms, task progress, and omits unsupported member platform enums', async () => {
+    seedRoom()
+    onStateChanged({ ...connected, snapshotRequestId: 'rooms-snapshot' })
+    const snap = snapshots.mock.lastCall?.[0]
+    const room = snap?.rooms?.[0]
+    expect(room).toMatchObject({
+      id: 'room_1',
+      title: '发布方案评审',
+      pinned: true,
+      coordinatorId: 'bot_grok',
+      running: false,
+      isFinal: true,
+      goal: '@Grok 研究员 请检查发布清单'
+    })
+    expect(room?.members).toEqual([
+      { botId: 'bot_grok', name: 'Grok 研究员', platformId: 'grok', role: 'coordinator', state: 'done' },
+      { botId: 'bot_gem', name: 'Gemini 审阅', role: 'member', state: 'idle' }
+    ])
+    expect(room?.taskCounts).toMatchObject({ done: 1, total: 1 })
+    expect(room?.messages).toHaveLength(2)
+
+    useRooms.setState((s) => ({
+      speakers: { ...s.speakers, room_1: 'Grok 研究员' },
+      turnProgress: { ...s.turnProgress, room_1: { turn: 2, limit: 8 } },
+      liveReplies: { ...s.liveReplies, room_1: { id: 'draft', author: 'Grok 研究员', authorBotId: 'bot_grok', text: '正在检查…' } }
+    }))
+    await vi.advanceTimersByTimeAsync(750)
+    const liveRoom = snapshots.mock.lastCall?.[0].rooms?.[0]
+    expect(liveRoom).toMatchObject({
+      running: true,
+      speaker: 'Grok 研究员',
+      turn: 2,
+      turnLimit: 8,
+      liveReply: { text: '正在检查…' }
+    })
+  })
+
+  it('queues mobile room briefs idempotently and stops running rooms', async () => {
+    seedRoom()
+    expect(onSendRoomCommand({ roomId: 'missing', text: 'Hi', clientMessageId: 'mobile_room_0' }))
+      .toEqual({ ok: false, status: 404, message: 'Room no longer exists on the desktop' })
+    expect(onSendRoomCommand({ roomId: 'room_1', text: '   ', clientMessageId: 'mobile_room_1' }))
+      .toEqual({ ok: false, status: 400, message: 'Message text is required' })
+
+    expect(onSendRoomCommand({ roomId: 'room_1', text: '@Grok 研究员 再核对一遍', clientMessageId: 'mobile_room_1' }))
+      .toEqual({ ok: true, messageId: 'mobile_room_1' })
+    expect(useRooms.getState().rooms[0]?.messages.at(-1)).toMatchObject({
+      id: 'mobile_room_1',
+      author: 'User',
+      text: '@Grok 研究员 再核对一遍'
+    })
+    expect(onSendRoomCommand({ roomId: 'room_1', text: '@Grok 研究员 再核对一遍', clientMessageId: 'mobile_room_1' }))
+      .toEqual({ ok: true, messageId: 'mobile_room_1' })
+    expect(onSendRoomCommand({ roomId: 'room_1', text: 'Different text', clientMessageId: 'mobile_room_1' }))
+      .toEqual({ ok: false, status: 409, message: 'Message ID is already in use' })
+
+    useRooms.setState((s) => ({ speakers: { ...s.speakers, room_1: 'Grok 研究员' } }))
+    onCommand({ kind: 'stopRoom', roomId: 'room_1' })
+    expect(useRooms.getState().speakers.room_1).toBeUndefined()
   })
 })
 

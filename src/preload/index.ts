@@ -32,6 +32,7 @@ import {
 import {
   MOBILE_SYNC_CHANNELS,
   type MobileRelayCommand,
+  type MobileRoomSendCommand,
   type MobileSendCommand,
   type MobileSendResult,
   type MobileSyncStateView
@@ -294,6 +295,19 @@ const bridge: BotHubBridge = {
       }
       ipcRenderer.on(MOBILE_SYNC_CHANNELS.sendCommand, handler)
       return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.sendCommand, handler)
+    },
+    onSendRoomCommand: (listener) => {
+      const handler = (_event: unknown, requestId: string, command: MobileRoomSendCommand) => {
+        let result: MobileSendResult
+        try {
+          result = listener(command)
+        } catch {
+          result = { ok: false, status: 503, message: 'Desktop could not queue the room message' }
+        }
+        ipcRenderer.send(MOBILE_SYNC_CHANNELS.sendCommandResult, requestId, result)
+      }
+      ipcRenderer.on(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
+      return () => ipcRenderer.removeListener(MOBILE_SYNC_CHANNELS.sendRoomCommand, handler)
     }
   },
   vault: {

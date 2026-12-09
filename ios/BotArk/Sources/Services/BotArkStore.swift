@@ -470,6 +470,86 @@ public final class BotArkStore {
         }
     }
 
+    public var canSendToRooms: Bool {
+        connectionState.isBridgeConnected
+    }
+
+    public func sendRoomMessage(roomId: String, text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let desktop = pairedDesktop, connectionState.isBridgeConnected else {
+            lastError = String(localized: "Connect to the desktop app to message collaboration rooms.")
+            return
+        }
+        let clientMsgId = "ios_room_\(UUID().uuidString.lowercased())"
+        var userMsg = SyncedRoomMessage(
+            id: clientMsgId,
+            author: "User",
+            text: trimmed,
+            createdAt: Date().timeIntervalSince1970 * 1000,
+            delivery: "sending"
+        )
+        userMsg.isLocalRelayMessage = true
+        upsertRoomMessage(roomId: roomId, message: userMsg)
+        do {
+            let messageId = try await bridge.sendRoomMessage(
+                desktop: desktop,
+                roomId: roomId,
+                text: trimmed,
+                clientMessageId: clientMsgId
+            )
+            if messageId != clientMsgId {
+                removeLocalRelayRoomMessage(roomId: roomId, messageId: clientMsgId)
+            }
+        } catch {
+            updateLocalRelayRoomMessage(roomId: roomId, messageId: clientMsgId) { msg in
+                msg.delivery = "failed"
+                msg.error = error.localizedDescription
+            }
+        }
+    }
+
+    public func stopRoom(roomId: String) {
+        guard let desktop = pairedDesktop, connectionState.isBridgeConnected else { return }
+        Task { await bridge.stopRoom(desktop: desktop, roomId: roomId) }
+    }
+
+    private func upsertRoomMessage(roomId: String, message: SyncedRoomMessage) {
+        guard var currentRooms = snapshot.rooms,
+              let roomIdx = currentRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        var room = currentRooms[roomIdx]
+        if let idx = room.messages.firstIndex(where: { $0.id == message.id }) {
+            room.messages[idx] = message
+        } else {
+            room.messages.append(message)
+        }
+        currentRooms[roomIdx] = room
+        snapshot.rooms = currentRooms
+    }
+
+    private func removeLocalRelayRoomMessage(roomId: String, messageId: String) {
+        guard var currentRooms = snapshot.rooms,
+              let roomIdx = currentRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        var room = currentRooms[roomIdx]
+        room.messages.removeAll { $0.id == messageId && $0.isLocalRelayMessage }
+        currentRooms[roomIdx] = room
+        snapshot.rooms = currentRooms
+    }
+
+    private func updateLocalRelayRoomMessage(
+        roomId: String,
+        messageId: String,
+        mutate: (inout SyncedRoomMessage) -> Void
+    ) {
+        guard var currentRooms = snapshot.rooms,
+              let roomIdx = currentRooms.firstIndex(where: { $0.id == roomId }) else { return }
+        var room = currentRooms[roomIdx]
+        guard let msgIdx = room.messages.firstIndex(where: { $0.id == messageId && $0.isLocalRelayMessage }) else { return }
+        mutate(&room.messages[msgIdx])
+        currentRooms[roomIdx] = room
+        snapshot.rooms = currentRooms
+    }
+
     public func decideApproval(item: PendingApprovalItem, decision: String) async {
         // Optimistically remove card
         if var list = snapshot.approvals[item.accountId] {

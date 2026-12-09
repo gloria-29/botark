@@ -4,7 +4,14 @@ import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
-import { buildPairingUri, parsePairingUri, type MobileRelayCommand, type MobileSendCommand, type MobileSendResult } from '@shared/mobileSync'
+import {
+  buildPairingUri,
+  parsePairingUri,
+  type MobileRelayCommand,
+  type MobileRoomSendCommand,
+  type MobileSendCommand,
+  type MobileSendResult
+} from '@shared/mobileSync'
 import {
   decryptAesGcmCombined,
   encryptAesGcmCombined,
@@ -279,6 +286,51 @@ describe('MobileSyncServer zero-server LAN bridge', () => {
     } finally {
       await srv.stop()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('relays collaboration room briefs and stop commands only to authenticated paired devices', async () => {
+    const commands: MobileRelayCommand[] = []
+    const roomSends: MobileRoomSendCommand[] = []
+    const server = new MobileSyncServer({
+      defaultPort: 0,
+      onCommand: (cmd) => commands.push(cmd),
+      onSendRoomMessage: async (cmd) => {
+        if (cmd.roomId !== 'room_1') return { ok: false, status: 404, message: 'Room not found' }
+        roomSends.push(cmd)
+        return { ok: true, messageId: cmd.clientMessageId }
+      }
+    })
+    try {
+      const { base, deviceToken } = await pairTestDevice(server)
+      const post = (path: string, body?: Record<string, string>, token = deviceToken) =>
+        fetch(`${base}/api/mobile/v1/${path}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          body: body && JSON.stringify(body)
+        })
+
+      expect((await post('rooms/room_1/send', { text: 'Hi', clientMessageId: 'room-msg-1' }, '')).status).toBe(401)
+      expect((await post('rooms/room_1/send', { text: '   ', clientMessageId: 'room-msg-empty' })).status).toBe(400)
+      expect((await post('rooms/room_1/send', { text: 'Hi', clientMessageId: 'bad id!' })).status).toBe(400)
+      expect((await post('rooms/missing/send', { text: 'Hi', clientMessageId: 'room-msg-404' })).status).toBe(404)
+
+      const sent = await post('rooms/room_1/send', { text: ' @Grok 请审阅方案 ', clientMessageId: 'room-msg-1' })
+      expect(sent.status).toBe(200)
+      expect(await sent.json()).toMatchObject({ ok: true, messageId: 'room-msg-1' })
+      expect(roomSends).toEqual([{ roomId: 'room_1', text: '@Grok 请审阅方案', clientMessageId: 'room-msg-1' }])
+
+      const retry = await post('rooms/room_1/send', { text: '@Grok 请审阅方案', clientMessageId: 'room-msg-1' })
+      expect(retry.status).toBe(200)
+      expect(roomSends).toHaveLength(1)
+      expect((await post('rooms/room_1/send', { text: 'Changed', clientMessageId: 'room-msg-1' })).status).toBe(409)
+      expect((await post('bots/room_1/send', { text: '@Grok 请审阅方案', clientMessageId: 'room-msg-1' })).status).toBe(409)
+
+      expect((await post('rooms/room_1/stop', undefined, '')).status).toBe(401)
+      expect((await post('rooms/room_1/stop')).status).toBe(200)
+      expect(commands).toEqual([{ kind: 'stopRoom', roomId: 'room_1' }])
+    } finally {
+      await server.stop()
     }
   })
 

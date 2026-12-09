@@ -19,6 +19,7 @@ import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.model.SyncedMediaPart
 import com.qybaihe.botark.model.SyncedMessage
+import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.service.DesktopBridgeClient
 import com.qybaihe.botark.service.DesktopBridgeException
@@ -511,6 +512,73 @@ class BotArkViewModel(application: Application) : AndroidViewModel(application) 
                 vault.saveSnapshotCache(updated)
                 st.copy(snapshot = updated)
             }
+        }
+    }
+
+    fun sendRoomMessage(roomId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val state = _uiState.value
+        val desktop = state.pairedDesktop
+        if (desktop == null || !state.connectionState.isBridgeConnected) {
+            viewModelScope.launch { commandErrorChannel.send("请连接电脑端 BotArk 后在协作群中发消息") }
+            return
+        }
+        val clientMsgId = "and_room_${UUID.randomUUID()}"
+        val userMsg = SyncedRoomMessage(
+            id = clientMsgId,
+            author = "User",
+            text = trimmed,
+            createdAt = System.currentTimeMillis().toDouble(),
+            delivery = "sending",
+            isLocalRelayMessage = true
+        )
+        updateLocalRelayRoomMessage(roomId, clientMsgId) { userMsg }
+        viewModelScope.launch {
+            try {
+                val messageId = bridge.sendRoomMessage(desktop, roomId, trimmed, clientMsgId)
+                if (messageId != clientMsgId) updateLocalRelayRoomMessage(roomId, clientMsgId) { null }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                updateLocalRelayRoomMessage(roomId, clientMsgId) {
+                    it.copy(delivery = "failed", error = e.message ?: "发送失败")
+                }
+            }
+        }
+    }
+
+    fun stopRoom(roomId: String) {
+        val desktop = _uiState.value.pairedDesktop
+        if (desktop != null && _uiState.value.connectionState.isBridgeConnected) {
+            launchDesktopCommand("停止协作失败") { bridge.stopRoom(desktop, roomId) }
+        }
+    }
+
+    private fun updateLocalRelayRoomMessage(
+        roomId: String,
+        messageId: String,
+        change: (SyncedRoomMessage) -> SyncedRoomMessage?
+    ) {
+        _uiState.update { state ->
+            val idx = state.snapshot.rooms.indexOfFirst { it.id == roomId }
+            if (idx < 0) return@update state
+            val room = state.snapshot.rooms[idx]
+            val existingIdx = room.messages.indexOfFirst { it.id == messageId }
+            val updated = if (existingIdx >= 0) {
+                room.messages.mapNotNull { msg ->
+                    if (msg.id == messageId && msg.isLocalRelayMessage) change(msg) else msg
+                }
+            } else {
+                val created = change(
+                    SyncedRoomMessage(id = messageId, author = "User", isLocalRelayMessage = true)
+                )
+                if (created != null) room.messages + created else room.messages
+            }
+            val rooms = state.snapshot.rooms.toMutableList().apply {
+                this[idx] = room.copy(messages = updated)
+            }
+            state.copy(snapshot = state.snapshot.copy(rooms = rooms))
         }
     }
 

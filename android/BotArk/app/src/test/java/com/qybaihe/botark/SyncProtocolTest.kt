@@ -4,10 +4,15 @@ import com.qybaihe.botark.model.PairingPayload
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedMessage
+import com.qybaihe.botark.model.SyncedRoom
+import com.qybaihe.botark.model.SyncedRoomMember
+import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.WorkspaceSnapshot
 import com.qybaihe.botark.service.DirectHermesClient
 import com.qybaihe.botark.service.HermesSseParser
 import com.qybaihe.botark.service.SyncCrypto
+import com.qybaihe.botark.ui.screens.RoomMentionAutocomplete
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -106,5 +111,68 @@ class SyncProtocolTest {
     fun normalizeDirectHermesUrls() {
         assertEquals("http://127.0.0.1:8642", DirectHermesClient.normalizeBaseUrl("127.0.0.1:8642/v1/chat/completions"))
         assertEquals("https://hermes.ts.net:8642", DirectHermesClient.normalizeBaseUrl("https://hermes.ts.net:8642/v1/"))
+    }
+
+    @Test
+    fun decodesCollaborationRoomsAndToleratesLegacySnapshotsAndUnknownPlatforms() {
+        val json = Json { ignoreUnknownKeys = true }
+        val legacy = json.decodeFromString<WorkspaceSnapshot>(
+            """{"version":1,"updatedAtMs":1,"hostName":"Mac","groups":[],"bots":[],"accounts":{},"messages":{},"approvals":{}}"""
+        )
+        assertEquals(emptyList<SyncedRoom>(), legacy.rooms)
+
+        val decoded = json.decodeFromString<WorkspaceSnapshot>(
+            """
+            {
+              "version": 1,
+              "rooms": [{
+                "id": "room_1",
+                "title": "发布评审",
+                "mode": "auto",
+                "coordinatorId": "bot_grok",
+                "goal": "请审阅发布方案",
+                "running": true,
+                "speaker": "Grok 研究员",
+                "turn": 2,
+                "turnLimit": 8,
+                "taskCounts": {"open": 1, "working": 1, "done": 1, "failed": 0, "total": 2},
+                "members": [
+                  {"botId": "bot_grok", "name": "Grok 研究员", "platformId": "grok", "role": "coordinator", "state": "working"},
+                  {"botId": "bot_gem", "name": "Gemini 审阅", "platformId": "gemini", "role": "member", "state": "done"}
+                ],
+                "messages": [{"id": "m1", "author": "User", "text": "@Grok 研究员 请审阅"}]
+              }]
+            }
+            """.trimIndent()
+        )
+        val room = decoded.rooms.first()
+        assertEquals("发布评审", room.title)
+        assertEquals(PlatformId.GROK, room.members[0].platform)
+        assertNull(room.members[1].platform)
+        assertEquals("gemini", room.members[1].platformId)
+        assertEquals(1, room.taskCounts.working)
+    }
+
+    @Test
+    fun desktopSnapshotReconcilesOptimisticRoomSendById() {
+        val pending = SyncedRoomMessage("room-client-1", "User", text = "Draft", delivery = "sending", isLocalRelayMessage = true)
+        val current = WorkspaceSnapshot(rooms = listOf(SyncedRoom("room_1", "评审", messages = listOf(pending))))
+        val incoming = WorkspaceSnapshot(rooms = listOf(SyncedRoom("room_1", "评审")))
+        assertEquals(listOf(pending), incoming.carryingLocalRelayMessages(current).rooms.first().messages)
+        assertEquals(emptyList<SyncedRoomMessage>(), incoming.withoutLocalRelayMessages().rooms.first().messages)
+    }
+
+    @Test
+    fun roomMentionAutocompleteMatchesAndInsertsMember() {
+        val members = listOf(
+            SyncedRoomMember("b1", "Grok 研究员", platformId = "grok", role = "coordinator"),
+            SyncedRoomMember("b2", "Muse 审阅", platformId = "meta-muse")
+        )
+        assertNull(RoomMentionAutocomplete.activeQuery("email@example.com"))
+        assertNull(RoomMentionAutocomplete.activeQuery("你好 @Grok 研究员 请"))
+        assertEquals("", RoomMentionAutocomplete.activeQuery("请 @"))
+        assertEquals("gr", RoomMentionAutocomplete.activeQuery("请 @gr"))
+        assertEquals(listOf("b1"), RoomMentionAutocomplete.matchingMembers("gr", members).map { it.botId })
+        assertEquals("请 @Grok 研究员 ", RoomMentionAutocomplete.insertMention(members[0], "请 @gr"))
     }
 }

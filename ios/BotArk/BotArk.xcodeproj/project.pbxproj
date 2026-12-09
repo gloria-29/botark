@@ -17,6 +17,7 @@
 		66503001C65F11F6E60CA420 /* SyncSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53CE6D2458F68E63E53D7FB4 /* SyncSettingsView.swift */; };
 		73BC6352995A317FB2376AB8 /* PlusJakartaSans-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = DAB5B52AC0D3EC596FEDB941 /* PlusJakartaSans-Medium.ttf */; };
 		75572630A7938AE162D6C923 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD2C91A7CE05653D5CFEF103 /* RootTabView.swift */; };
+		75572630A7938AE162D6C924 /* RoomsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD2C91A7CE05653D5CFEF104 /* RoomsView.swift */; };
 		7DEFDEAA5AECC8E3BD6651E3 /* BotArkStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C4071142A7324A7DE5D74F1 /* BotArkStore.swift */; };
 		83F7B36E9B9818C35287CD3C /* StandaloneBotWebView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25BD4034BCAC8D4410013E12 /* StandaloneBotWebView.swift */; };
 		84082B8424F641D2DB2EDAF2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 7FAC39B77E6E821846094A99 /* Assets.xcassets */; };
@@ -73,6 +74,7 @@
 		D844DC4D0F78A973224A8410 /* JetBrainsMono-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "JetBrainsMono-Medium.ttf"; sourceTree = "<group>"; };
 		DAB5B52AC0D3EC596FEDB941 /* PlusJakartaSans-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "PlusJakartaSans-Medium.ttf"; sourceTree = "<group>"; };
 		DD2C91A7CE05653D5CFEF103 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
+		DD2C91A7CE05653D5CFEF104 /* RoomsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomsView.swift; sourceTree = "<group>"; };
 		F3FA2D59707EA72BF86B1743 /* SyncCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCrypto.swift; sourceTree = "<group>"; };
 		F6F6463B8194B75E651BD4DE /* BotArkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotArkApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -120,6 +122,7 @@
 				0D421E4D33505238D2C84C35 /* ChatView.swift */,
 				A1C9998F25E8CAF5F0B3DE9C /* PlatformBadgeView.swift */,
 				46B91B7B4B2C0786F1752C45 /* QRScannerView.swift */,
+				DD2C91A7CE05653D5CFEF104 /* RoomsView.swift */,
 				DD2C91A7CE05653D5CFEF103 /* RootTabView.swift */,
 				25BD4034BCAC8D4410013E12 /* StandaloneBotWebView.swift */,
 				53CE6D2458F68E63E53D7FB4 /* SyncSettingsView.swift */,
@@ -281,6 +284,7 @@
 				F1EB6DA6B413A0414D6E7B39 /* KeychainStore.swift in Sources */,
 				D04F5894C92A08315C0D6FD7 /* PlatformBadgeView.swift in Sources */,
 				F8C40DA2C27CE2B9F0E55FE5 /* QRScannerView.swift in Sources */,
+				75572630A7938AE162D6C924 /* RoomsView.swift in Sources */,
 				75572630A7938AE162D6C923 /* RootTabView.swift in Sources */,
 				83F7B36E9B9818C35287CD3C /* StandaloneBotWebView.swift in Sources */,
 				19A641BF12E3005FD8CC3291 /* SyncCrypto.swift in Sources */,
