@@ -117,6 +117,13 @@ interface PendingSend {
   sessionId?: string
 }
 
+interface ApprovalPollState {
+  timer?: ReturnType<typeof setTimeout>
+  users: number
+  failures: number
+  stopped: boolean
+}
+
 export class MuseAdapter implements PlatformAdapter {
   readonly id = 'meta-muse' as const
   readonly name = 'Meta Muse'
@@ -128,7 +135,8 @@ export class MuseAdapter implements PlatformAdapter {
   private readonly approvalStates = new Map<string, ApprovalState>()
   private readonly sends = new Map<string, PendingSend>()
   private readonly activeSends = new Map<string, PendingSend>()
-  private readonly approvalPolling = new Map<string, { timer: ReturnType<typeof setInterval>; users: number }>()
+  private readonly approvalPolling = new Map<string, ApprovalPollState>()
+  private readonly lastApprovalEventAt = new Map<string, number>()
   private bridgeUnsub: Unsubscribe | null = null
 
   constructor() {
@@ -180,7 +188,7 @@ export class MuseAdapter implements PlatformAdapter {
         break
       }
       case 'approvals':
-        this.applyApprovals(event.accountId, this.approvalState(event.accountId), event.pending, event)
+        this.applyApprovals(event.accountId, this.approvalState(event.accountId), event.pending, event, true)
         break
       case 'sent': {
         const send = this.correlatedSend(event)
@@ -362,14 +370,33 @@ export class MuseAdapter implements PlatformAdapter {
   private pollApprovals(accountId: string): () => void {
     let poll = this.approvalPolling.get(accountId)
     if (!poll) {
-      poll = { users: 0, timer: setInterval(() => void this.listApprovals(accountId).catch(() => undefined), 3000) }
-      this.approvalPolling.set(accountId, poll)
+      const active: ApprovalPollState = { users: 0, failures: 0, stopped: false }
+      this.approvalPolling.set(accountId, active)
+      const tick = async () => {
+        if (active.stopped || active.users === 0) return
+        let delayMs = 3000
+        try {
+          await this.readApprovalsOrThrow(accountId)
+          active.failures = 0
+          // Live stream approval events already keep the ledger fresh; poll gently in that case.
+          if (Date.now() - (this.lastApprovalEventAt.get(accountId) ?? 0) < 15_000) delayMs = 12_000
+        } catch {
+          if (this.getStatus(accountId) === 'offline') return
+          delayMs = Math.min(30_000, 3000 * Math.pow(2, Math.min(active.failures++, 4)))
+        }
+        if (!active.stopped && active.users > 0) {
+          active.timer = setTimeout(() => void tick(), delayMs)
+        }
+      }
+      active.timer = setTimeout(() => void tick(), 3000)
+      poll = active
     }
     const active = poll
     active.users++
     return () => {
       if (--active.users === 0) {
-        clearInterval(active.timer)
+        active.stopped = true
+        clearTimeout(active.timer)
         this.approvalPolling.delete(accountId)
       }
     }
@@ -512,11 +539,18 @@ export class MuseAdapter implements PlatformAdapter {
     this.approvalStates.delete(accountId)
   }
 
-  private applyApprovals(accountId: string, state: ApprovalState, raw: unknown, metadata: MuseApprovalStreamMetadata): MuseApproval[] {
+  private applyApprovals(
+    accountId: string,
+    state: ApprovalState,
+    raw: unknown,
+    metadata: MuseApprovalStreamMetadata,
+    fromStream = false
+  ): MuseApproval[] {
     if (this.approvalStates.get(accountId) !== state ||
         (metadata.approvalVersion !== undefined && metadata.approvalVersion <= state.version)) {
       return this.pendingApprovals.get(accountId) ?? []
     }
+    if (fromStream) this.lastApprovalEventAt.set(accountId, Date.now())
     if (metadata.approvalVersion !== undefined) state.version = metadata.approvalVersion
     const pending = state.ledger.apply(raw, metadata.terminalApprovalIds).map(mapMuseApproval)
     this.pendingApprovals.set(accountId, pending)
@@ -527,23 +561,25 @@ export class MuseAdapter implements PlatformAdapter {
     return pending
   }
 
+  private async readApprovalsOrThrow(accountId: string): Promise<MuseApproval[]> {
+    if (this.getStatus(accountId) === 'offline') throw new AdapterError('not-connected', 'Muse is offline')
+    const state = this.approvalState(accountId)
+    const versionAtStart = state.version
+    const raw = await this.bridge().rpc({ accountId, method: 'egress.approvals', params: {} })
+    const metadata = raw && typeof raw === 'object' ? raw as MuseApprovalStreamMetadata : {}
+    if (metadata.approvalVersion === undefined && state.version !== versionAtStart) return this.pendingApprovals.get(accountId) ?? []
+    return this.applyApprovals(accountId, state, raw, metadata)
+  }
+
   async listApprovals(accountId: string): Promise<MuseApproval[]> {
     if (this.getStatus(accountId) === 'offline') return []
     const state = this.approvalState(accountId)
     if (state.read) return state.read
-    const versionAtStart = state.version
-    const read = (async () => {
-      try {
-        const raw = await this.bridge().rpc({ accountId, method: 'egress.approvals', params: {} })
-        const metadata = raw && typeof raw === 'object' ? raw as MuseApprovalStreamMetadata : {}
-        if (metadata.approvalVersion === undefined && state.version !== versionAtStart) return this.pendingApprovals.get(accountId) ?? []
-        return this.applyApprovals(accountId, state, raw, metadata)
-      } catch {
-        return this.pendingApprovals.get(accountId) ?? []
-      }
-    })().finally(() => {
-      if (state.read === read) state.read = undefined
-    })
+    const read = this.readApprovalsOrThrow(accountId)
+      .catch(() => this.pendingApprovals.get(accountId) ?? [])
+      .finally(() => {
+        if (state.read === read) state.read = undefined
+      })
     state.read = read
     return read
   }

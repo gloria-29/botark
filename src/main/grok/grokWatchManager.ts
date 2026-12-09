@@ -25,9 +25,16 @@ import {
   type ParsedGrokTranscriptEntry
 } from './grokTranscriptDecoder'
 import {
-  compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokRows, grokSeq, grokSessionKey,
-  hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
+  compareGrokEntries, GrokEntryRevisions, grokCursorRecoveryHint, grokFrameMatchesScope, grokRows, grokSeq,
+  grokSessionKey, hydrateGrokEntry, matchesGrokScope, readGrokTranscriptGap, transcriptEntries
 } from './grokTranscriptWatch'
+
+interface FrameSubscriber {
+  agentId: string
+  sessionId: string
+  listener: (frame: Record<string, unknown>) => void
+  onConnectionChange?: (connected: boolean) => void
+}
 
 interface AgentCursorState {
   agentId: string
@@ -52,6 +59,17 @@ export interface GrokAccountWatchHandle {
   rebindNetwork: () => void
   watchesSession: (agentId: string, sessionId: string) => boolean
   getWatermark: (agentId: string, sessionId: string) => string | undefined
+  /**
+   * Tap raw `WatchGrokBotTranscripts` frames for an already-watched session so
+   * per-turn reply waiters do not need to open a duplicate stream. Returns
+   * `undefined` when the session is not covered by this account watch.
+   */
+  subscribeFrames?: (
+    agentId: string,
+    sessionId: string,
+    listener: (frame: Record<string, unknown>) => void,
+    onConnectionChange?: (connected: boolean) => void
+  ) => (() => void) | undefined
   updateTargets: (
     agentIds?: string[],
     conversationMap?: Record<string, string | string[]>,
@@ -66,6 +84,14 @@ export interface GrokAccountWatchHandle {
     media: MuseMediaPartView[] | undefined,
     signal?: AbortSignal
   ) => Promise<MuseMediaPartView[] | undefined>
+  /** Resolve a single attachment path via the account presigned-read cache (`forceRefresh` bypasses the cache). */
+  resolveReadUrl: (
+    client: GrokConnectClient,
+    agentId: string,
+    sessionId: string,
+    path: string,
+    opts?: { forceRefresh?: boolean; signal?: AbortSignal }
+  ) => Promise<{ url: string; contentType?: string } | undefined>
 }
 
 function maxSeqStr(a: string, b: string): string {
@@ -125,8 +151,10 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private readonly approvals = new Map<string, GrokPendingApprovalItem>()
   private readonly presignedReads = new Map<string, PresignedCacheEntry>()
   private readonly recentTools = new Map<string, Map<string, MuseToolCallView>>()
+  private readonly frameSubscribers = new Set<FrameSubscriber>()
 
   private stopped = false
+  private streaming = false
   private currentAbort: AbortController | null = null
   private loopPromise: Promise<void> | null = null
   private restartRequested = false
@@ -187,6 +215,36 @@ class AccountWatchController implements GrokAccountWatchHandle {
     const cursor = this.cursors.get(grokSessionKey(agentId, sessionId))
     if (!cursor?.seeded || cursor.backfillMinSeq !== undefined) return undefined
     return cursor.afterUpdatedSeq
+  }
+
+  subscribeFrames(
+    agentId: string,
+    sessionId: string,
+    listener: (frame: Record<string, unknown>) => void,
+    onConnectionChange?: (connected: boolean) => void
+  ): (() => void) | undefined {
+    if (this.stopped || !this.watchesSession(agentId, sessionId)) return undefined
+    const subscriber: FrameSubscriber = { agentId, sessionId, listener, onConnectionChange }
+    this.frameSubscribers.add(subscriber)
+    onConnectionChange?.(this.streaming)
+    return () => {
+      this.frameSubscribers.delete(subscriber)
+    }
+  }
+
+  private notifyStreamState(connected: boolean): void {
+    this.streaming = connected
+    for (const subscriber of [...this.frameSubscribers]) {
+      try { subscriber.onConnectionChange?.(connected) } catch { /* subscriber owns its errors */ }
+    }
+  }
+
+  private dispatchFrame(frame: Record<string, unknown>): void {
+    if (this.frameSubscribers.size === 0) return
+    for (const subscriber of [...this.frameSubscribers]) {
+      if (!grokFrameMatchesScope(frame, subscriber.agentId, subscriber.sessionId)) continue
+      try { subscriber.listener(frame) } catch { /* subscriber owns its errors */ }
+    }
   }
 
   updateTargets(
@@ -359,7 +417,7 @@ class AccountWatchController implements GrokAccountWatchHandle {
           const exp = Number(ro['expiresAtMs'] ?? ro['expires_at_ms'] ?? now + 15 * 60_000)
           const ct = str(ro['contentType'] ?? ro['content_type']) || undefined
           if (p && url) {
-            this.presignedReads.set(keyFor(p), {
+            this.rememberPresignedRead(keyFor(p), {
               url,
               expiresAtMs: exp > 0 ? exp : now + 15 * 60_000,
               contentType: ct
@@ -385,6 +443,56 @@ class AccountWatchController implements GrokAccountWatchHandle {
     })
   }
 
+  private rememberPresignedRead(key: string, entry: PresignedCacheEntry): void {
+    this.presignedReads.delete(key)
+    this.presignedReads.set(key, entry)
+    if (this.presignedReads.size > 1024) this.presignedReads.delete(this.presignedReads.keys().next().value!)
+  }
+
+  async resolveReadUrl(
+    client: GrokConnectClient,
+    agentId: string,
+    sessionId: string,
+    path: string,
+    opts?: { forceRefresh?: boolean; signal?: AbortSignal }
+  ): Promise<{ url: string; contentType?: string } | undefined> {
+    if (this.stopped || !path) return undefined
+    opts?.signal?.throwIfAborted()
+    const now = Date.now()
+    const key = JSON.stringify([agentId, sessionId, path])
+    if (!opts?.forceRefresh) {
+      const cached = this.presignedReads.get(key)
+      if (cached && cached.expiresAtMs - now >= 30_000) {
+        return { url: cached.url, contentType: cached.contentType }
+      }
+    }
+    try {
+      const res = await client.resolveAttachmentReads({
+        agentId,
+        sessionId: sessionId || undefined,
+        paths: [path]
+      }, opts?.signal)
+      opts?.signal?.throwIfAborted()
+      const reads = Array.isArray(res['reads']) ? (res['reads'] as unknown[]) : []
+      for (const raw of reads) {
+        const ro = asObj(raw)
+        if (!ro) continue
+        const p = str(ro['path']) || path
+        const url = str(ro['url'])
+        if (p !== path || !url) continue
+        const exp = Number(ro['expiresAtMs'] ?? ro['expires_at_ms'] ?? now + 15 * 60_000)
+        const contentType = str(ro['contentType'] ?? ro['content_type']) || undefined
+        const entry = { url, expiresAtMs: exp > 0 ? exp : now + 15 * 60_000, contentType }
+        this.rememberPresignedRead(key, entry)
+        return { url, contentType }
+      }
+    } catch (error) {
+      opts?.signal?.throwIfAborted()
+      throw error
+    }
+    return undefined
+  }
+
   private triggerReconnect(): void {
     this.restartRequested = true
     if (this.currentAbort) {
@@ -399,6 +507,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   stop(): void {
     this.stopped = true
+    if (this.streaming) this.notifyStreamState(false)
+    this.frameSubscribers.clear()
     if (this.currentAbort) {
       this.currentAbort.abort()
       this.currentAbort = null
@@ -497,18 +607,21 @@ class AccountWatchController implements GrokAccountWatchHandle {
         const cursors = [...this.cursors.values()].map((c) => ({
           agent_id: c.agentId, generation: c.generation, after_updated_seq: c.afterUpdatedSeq, session_id: c.sessionId
         }))
+        this.notifyStreamState(true)
         for await (const frame of client.watchTranscripts({ cursors }, streamAc.signal)) {
           if (streamAc.signal.aborted) break
           const lifetimeMs = Number(frame['absolute_lifetime_ms'] ?? frame['absoluteLifetimeMs'] ?? 0)
           if (lifetimeMs > 5_000 && !lifetimeTimer) {
             lifetimeTimer = setTimeout(() => this.triggerReconnect(), Math.max(5_000, lifetimeMs - 3_000))
           }
+          this.dispatchFrame(frame)
           await this.handleFrame(client, frame, streamAc.signal)
         }
       } catch (error) {
         streamError = error
       } finally {
         clearTimeout(lifetimeTimer)
+        if (this.streaming) this.notifyStreamState(false)
         ac.signal.removeEventListener('abort', abortStream)
         streamAc.abort()
       }

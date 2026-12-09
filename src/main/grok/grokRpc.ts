@@ -320,8 +320,8 @@ export async function watchUntilReply(
     clearTimeout(settleTimer)
   }
 
-  let applied = Promise.resolve()
-  const applyInOrder = (update: () => Promise<void>) => {
+  let applied: Promise<unknown> = Promise.resolve()
+  const applyInOrder = <T>(update: () => Promise<T>): Promise<T> => {
     const next = applied.then(update)
     applied = next.catch(() => undefined)
     return next
@@ -329,8 +329,10 @@ export async function watchUntilReply(
 
   let historyTimer: ReturnType<typeof setTimeout> | undefined
   let historyTask: Promise<void> | undefined
+  let tappedStreamHealthy = false
+  let finishTap: (() => void) | undefined
   const scheduleHistoryRead = () => {
-    if (!sentId || signal.aborted || turnFailed || historyTask) return
+    if (!sentId || signal.aborted || turnFailed || historyTask || tappedStreamHealthy) return
     clearTimeout(historyTimer)
     historyTimer = setTimeout(() => {
       const readSignal = AbortSignal.any([signal, AbortSignal.timeout(GROK_REPLY_HISTORY_TIMEOUT_MS)])
@@ -348,100 +350,129 @@ export async function watchUntilReply(
     }, GROK_REPLY_HISTORY_INTERVAL_MS)
   }
 
-  try {
-    let failures = 0
-    let gapFloor: bigint | undefined
-    let lastBackfilled: bigint | undefined
-    let streamError: unknown
-    scheduleHistoryRead()
-    while (!signal.aborted && !turnFailed) {
-      assertCurrent()
-      let reconnect = false
-      streamError = undefined
-      try {
-        if (gapFloor !== undefined) {
-          const result = await readGrokTranscriptGap(client, { agentId, sessionId }, { floor: gapFloor, signal })
-          await applyInOrder(async () => {
-            if (result.generation !== undefined && result.generation > generation) resetGeneration(result.generation)
-            await acceptEntries(result.entries)
-            const watermark = grokSeq(result.watermark)
-            if (watermark > cursor) cursor = watermark
-          })
-          gapFloor = undefined
-        }
-        for await (const frame of client.watchTranscripts({
-          cursors: [{ agent_id: agentId, generation, after_updated_seq: cursor.toString(), session_id: sessionId }],
-          includeUnlistedAgents: false
-        }, signal)) {
-          let endStream = false
-          await applyInOrder(async () => {
-            assertCurrent()
-            const tf = asObj(frame['turn_failed'] ?? frame['turnFailed'])
-            if (tf && matchesScope(tf)) {
-              const related = str(tf['messageId'] ?? tf['message_id'] ?? tf['clientNonce'] ?? tf['client_nonce'])
-              if (related && sentId && related !== sentId && related !== echoEntryId && related !== anchor?.entryId) return
-              turnFailed = {
-                code: str(tf['code'] ?? 'TURN_FAILED'),
-                summary: str(tf['summary'] ?? 'Grok Bot 执行该轮对话失败')
-              }
-              if (!streamsInBackground) broadcastGrokEvent({
-                type: 'turn_failed', accountId, agentId, sessionId: sessionId || undefined,
-                turnId: str(tf['turnId'] ?? tf['turn_id']) || undefined, ...turnFailed
-              })
-              endStream = true
-              return
-            }
-            const state = asObj(frame['agent_state'] ?? frame['agentState'])
-            if (state && matchesScope(state)) {
-              isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
-                Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
-              if (isAgentRunning) {
-                if (roomProgressUntil === undefined) clearTimeout(settleTimer)
-              } else if ([...bubbles.values()].some(({ entry }) => !entry.isStreaming)) {
-                armSettle(1_800)
-              }
-            }
-            const cleared = asObj(frame['cleared'])
-            if (cleared && matchesScope(cleared)) {
-              const next = Number(cleared['newGeneration'] ?? cleared['new_generation'])
-              if (Number.isSafeInteger(next) && next > generation) resetGeneration(next)
-            }
-            const expired = asObj(frame['cursor_too_old'] ?? frame['cursorTooOld'])
-            if (expired && matchesScope(expired)) {
-              const hint = grokSeq(grokCursorRecoveryHint(expired))
-              gapFloor = cursor
-              if (lastBackfilled !== cursor) {
-                lastBackfilled = cursor
-                reconnect = true
-              }
-              if (hint > cursor) cursor = hint
-              endStream = true
-              return
-            }
-            const rows = grokRows(frame)
-            if (!rows || !matchesScope(rows)) return
-            const frameGeneration = Number(rows['generation'] ?? generation)
-            if (!Number.isSafeInteger(frameGeneration) || frameGeneration < generation) return
-            if (frameGeneration > generation) {
-              if (generation !== 0) resetGeneration(frameGeneration)
-              else generation = frameGeneration
-            }
-            if (await acceptEntries(transcriptEntries(rows, agentId, sessionId))) scheduleHistoryRead()
-          })
-          if (endStream) break
-        }
-      } catch (error) {
-        if (signal.aborted) break
-        assertCurrent()
-        if (error instanceof GrokConnectError && (error.status === 401 || error.status === 403)) throw error
-        streamError = error
+  let unsubscribeTap: (() => void) | undefined
+  let gapFloor: bigint | undefined
+  let reconnectDirect = false
+  const processFrame = async (frame: Record<string, unknown>, tapped: boolean): Promise<boolean> => {
+    assertCurrent()
+    const tf = asObj(frame['turn_failed'] ?? frame['turnFailed'])
+    if (tf && matchesScope(tf)) {
+      const related = str(tf['messageId'] ?? tf['message_id'] ?? tf['clientNonce'] ?? tf['client_nonce'])
+      if (related && sentId && related !== sentId && related !== echoEntryId && related !== anchor?.entryId) return false
+      turnFailed = {
+        code: str(tf['code'] ?? 'TURN_FAILED'),
+        summary: str(tf['summary'] ?? 'Grok Bot 执行该轮对话失败')
       }
-      if (signal.aborted || turnFailed) break
-      if (!reconnect) {
-        const baseMs = Math.min(20_000, Math.round(1_200 * Math.pow(1.7, failures++)))
-        const retryAfterMs = streamError instanceof GrokConnectError ? streamError.retryAfterMs : undefined
-        const ms = retryAfterMs ? Math.min(60_000, Math.max(baseMs, retryAfterMs)) : baseMs
-        await delay(ms, undefined, { signal }).catch(() => undefined)
+      if (!streamsInBackground && !tapped) broadcastGrokEvent({
+        type: 'turn_failed', accountId, agentId, sessionId: sessionId || undefined,
+        turnId: str(tf['turnId'] ?? tf['turn_id']) || undefined, ...turnFailed
+      })
+      finishTap?.()
+      return true
+    }
+    const state = asObj(frame['agent_state'] ?? frame['agentState'])
+    if (state && matchesScope(state)) {
+      isAgentRunning = Boolean(state['isRunning'] ?? state['is_running']) ||
+        Boolean(state['isComposingMessage'] ?? state['is_composing_message'])
+      if (isAgentRunning) {
+        if (roomProgressUntil === undefined) clearTimeout(settleTimer)
+      } else if ([...bubbles.values()].some(({ entry }) => !entry.isStreaming)) {
+        armSettle(1_800)
+      }
+    }
+    const cleared = asObj(frame['cleared'])
+    if (cleared && matchesScope(cleared)) {
+      const next = Number(cleared['newGeneration'] ?? cleared['new_generation'])
+      if (Number.isSafeInteger(next) && next > generation) resetGeneration(next)
+    }
+    const expired = asObj(frame['cursor_too_old'] ?? frame['cursorTooOld'])
+    if (expired && matchesScope(expired)) {
+      const hint = grokSeq(grokCursorRecoveryHint(expired))
+      const floor = cursor
+      if (hint > cursor) cursor = hint
+      if (tapped) {
+        // The account watch recovers its own cursor; backfill this turn's gap directly.
+        const result = await readGrokTranscriptGap(client, { agentId, sessionId }, { floor, signal }).catch(() => undefined)
+        if (result) await acceptEntries(result.entries)
+        return false
+      }
+      gapFloor = floor
+      reconnectDirect = true
+      return true
+    }
+    const rows = grokRows(frame)
+    if (!rows || !matchesScope(rows)) return false
+    const frameGeneration = Number(rows['generation'] ?? generation)
+    if (!Number.isSafeInteger(frameGeneration) || frameGeneration < generation) return false
+    if (frameGeneration > generation) {
+      if (generation !== 0) resetGeneration(frameGeneration)
+      else generation = frameGeneration
+    }
+    if (await acceptEntries(transcriptEntries(rows, agentId, sessionId))) scheduleHistoryRead()
+    return false
+  }
+
+  try {
+    unsubscribeTap = watchHandle?.subscribeFrames?.(
+      agentId,
+      sessionId,
+      (frame) => { void applyInOrder(() => processFrame(frame, true)) },
+      (connected) => {
+        tappedStreamHealthy = connected
+        if (connected) {
+          clearTimeout(historyTimer)
+          historyTimer = undefined
+        } else {
+          scheduleHistoryRead()
+        }
+      }
+    )
+
+    if (unsubscribeTap) {
+      await new Promise<void>((resolve) => {
+        finishTap = resolve
+        if (signal.aborted || turnFailed) resolve()
+        else signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    } else {
+      let failures = 0
+      let streamError: unknown
+      scheduleHistoryRead()
+      while (!signal.aborted && !turnFailed) {
+        assertCurrent()
+        reconnectDirect = false
+        streamError = undefined
+        try {
+          if (gapFloor !== undefined) {
+            const result = await readGrokTranscriptGap(client, { agentId, sessionId }, { floor: gapFloor, signal })
+            await applyInOrder(async () => {
+              if (result.generation !== undefined && result.generation > generation) resetGeneration(result.generation)
+              await acceptEntries(result.entries)
+              const watermark = grokSeq(result.watermark)
+              if (watermark > cursor) cursor = watermark
+            })
+            gapFloor = undefined
+          }
+          for await (const frame of client.watchTranscripts({
+            cursors: [{ agent_id: agentId, generation, after_updated_seq: cursor.toString(), session_id: sessionId }],
+            includeUnlistedAgents: false
+          }, signal)) {
+            const endStream = await applyInOrder(() => processFrame(frame, false))
+            if (endStream) break
+          }
+        } catch (error) {
+          if (signal.aborted) break
+          assertCurrent()
+          if (error instanceof GrokConnectError && (error.status === 401 || error.status === 403)) throw error
+          streamError = error
+        }
+        if (signal.aborted || turnFailed) break
+        if (!reconnectDirect) {
+          const baseMs = Math.min(20_000, Math.round(1_200 * Math.pow(1.7, failures++)))
+          const retryAfterMs = streamError instanceof GrokConnectError ? streamError.retryAfterMs : undefined
+          const ms = retryAfterMs ? Math.min(60_000, Math.max(baseMs, retryAfterMs)) : baseMs
+          await delay(ms, undefined, { signal }).catch(() => undefined)
+        }
       }
     }
     args.signal?.throwIfAborted()
@@ -450,6 +481,8 @@ export async function watchUntilReply(
       .sort((a, b) => compareGrokEntries(a.entry, b.entry)).map(({ bubble }) => bubble)
     return { ...messages.at(-1), text: messages.at(-1)?.text ?? '', messages, turnFailed, echoEntryId }
   } finally {
+    unsubscribeTap?.()
+    tappedStreamHealthy = false
     ac.abort()
     clearTimeout(timer)
     clearTimeout(settleTimer)
@@ -516,26 +549,43 @@ async function downloadGrokArtifact(
     }
   }
 
-  // 3. Direct URL or attachment alias/path via `ResolveGrokBotAttachmentReads`
+  // 3. Direct URL or attachment alias/path via `ResolveGrokBotAttachmentReads` (shared account cache)
   let targetUrl = req.url?.trim() || ''
   let hintedMime = ''
+  const cleanPath = rawPath.replace(/^grokatt:\/\//i, '')
+  const canPresign = Boolean(!targetUrl && rawPath && !/^https?:\/\//i.test(rawPath) && req.agentId)
+  const resolveRead = async (forceRefresh = false) => {
+    if (!canPresign || !req.agentId) return undefined
+    const watch = getGrokAccountWatch(accountId)
+    if (watch) {
+      return watch.resolveReadUrl(client, req.agentId, req.sessionId ?? '', cleanPath, { forceRefresh })
+    }
+    const resolved = await client.resolveAttachmentReads({
+      agentId: req.agentId,
+      sessionId: req.sessionId,
+      paths: [cleanPath]
+    })
+    const reads = Array.isArray(resolved['reads'])
+      ? (resolved['reads'] as Array<Record<string, unknown>>)
+      : []
+    const first = reads[0]
+    if (first && typeof first['url'] === 'string' && first['url']) {
+      return {
+        url: first['url'],
+        contentType: typeof first['contentType'] === 'string' ? first['contentType'] : undefined
+      }
+    }
+    return undefined
+  }
+
   if (!targetUrl && rawPath) {
     if (/^https?:\/\//i.test(rawPath)) {
       targetUrl = rawPath
-    } else if (req.agentId) {
-      const cleanPath = rawPath.replace(/^grokatt:\/\//i, '')
-      const resolved = await client.resolveAttachmentReads({
-        agentId: req.agentId,
-        sessionId: req.sessionId,
-        paths: [cleanPath]
-      })
-      const reads = Array.isArray(resolved['reads'])
-        ? (resolved['reads'] as Array<Record<string, unknown>>)
-        : []
-      const first = reads[0]
-      if (first && typeof first['url'] === 'string' && first['url']) {
-        targetUrl = first['url']
-        hintedMime = typeof first['contentType'] === 'string' ? first['contentType'] : ''
+    } else if (canPresign) {
+      const read = await resolveRead()
+      if (read) {
+        targetUrl = read.url
+        hintedMime = read.contentType ?? ''
       }
     }
   }
@@ -544,7 +594,17 @@ async function downloadGrokArtifact(
     throw new Error('Unable to resolve Grok attachment or document URL')
   }
 
-  const res = await fetcher(targetUrl, { method: 'GET' })
+  let res = await fetcher(targetUrl, { method: 'GET' })
+  if (!res.ok && (res.status === 401 || res.status === 403) && canPresign) {
+    // A cached presigned URL may have expired early; re-resolve once before failing the download.
+    void res.body?.cancel().catch(() => undefined)
+    const fresh = await resolveRead(true).catch(() => undefined)
+    if (fresh && fresh.url !== targetUrl) {
+      targetUrl = fresh.url
+      hintedMime = fresh.contentType ?? hintedMime
+      res = await fetcher(targetUrl, { method: 'GET' })
+    }
+  }
   if (!res.ok) {
     throw new Error(`Grok attachment download failed (${res.status})`)
   }

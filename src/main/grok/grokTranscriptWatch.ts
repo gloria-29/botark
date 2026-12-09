@@ -43,6 +43,22 @@ export function grokRows(frame: Record<string, unknown>): Record<string, unknown
   return asObj(frame['rows'] ?? frame['Rows']) ?? (Array.isArray(frame['entries']) ? frame : null)
 }
 
+const SCOPED_FRAME_KEYS = [
+  'agent_state', 'agentState', 'turn_failed', 'turnFailed',
+  'cleared', 'cursor_too_old', 'cursorTooOld'
+] as const
+
+/** Whether a multiplexed `WatchGrokBotTranscripts` frame targets `(agentId, sessionId)`. */
+export function grokFrameMatchesScope(frame: Record<string, unknown>, agentId: string, sessionId: string): boolean {
+  const rows = grokRows(frame)
+  if (rows) return matchesGrokScope(rows, agentId, sessionId)
+  for (const key of SCOPED_FRAME_KEYS) {
+    const payload = asObj(frame[key])
+    if (payload) return matchesGrokScope(payload, agentId, sessionId)
+  }
+  return false
+}
+
 export function transcriptEntries(value: unknown, agentId: string, sessionId: string): ParsedGrokTranscriptEntry[] {
   const entries = asObj(value)?.['entries']
   if (!Array.isArray(entries)) return []

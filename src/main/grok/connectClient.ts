@@ -267,6 +267,39 @@ export interface UploadedAttachmentRef {
   contentType: string
 }
 
+/** Run async work over `items` with bounded concurrency, stopping early on the first failure. */
+export async function mapWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  let next = 0
+  let failed: unknown
+  let hasFailed = false
+  const worker = async () => {
+    while (!hasFailed) {
+      signal?.throwIfAborted()
+      const index = next++
+      if (index >= items.length) return
+      try {
+        await fn(items[index]!, index)
+      } catch (error) {
+        if (!hasFailed) {
+          hasFailed = true
+          failed = error
+        }
+        return
+      }
+    }
+  }
+  const workers = Math.max(1, Math.min(concurrency, items.length))
+  await Promise.all(Array.from({ length: workers }, () => worker()))
+  if (hasFailed) throw failed
+}
+
+export const GROK_MULTIPART_PUT_CONCURRENCY = 3
+
 export class GrokConnectClient {
   private readonly baseUrl: string
   private readonly opts: GrokConnectClientOptions
@@ -505,7 +538,7 @@ export class GrokConnectClient {
       const parts = Array.isArray(presigned['parts'])
         ? (presigned['parts'] as Array<Record<string, unknown>>)
         : []
-      for (const p of parts) {
+      await mapWithConcurrency(parts, GROK_MULTIPART_PUT_CONCURRENCY, async (p) => {
         const partNumber = Number(p['partNumber'] ?? p['part_number'] ?? 1)
         const offset = Number(
           p['offsetBytes'] ?? p['offset_bytes'] ?? (partNumber - 1) * partSize
@@ -526,7 +559,7 @@ export class GrokConnectClient {
         if (!putRes.ok) {
           throw new Error(`Attachment multipart PUT failed (${putRes.status})`)
         }
-      }
+      }, signal)
     } else {
       let target = putTarget
       if (!target?.url) {

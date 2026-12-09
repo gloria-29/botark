@@ -1,11 +1,14 @@
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import type { GrokConnectClient } from './connectClient'
 import { watchUntilReply } from './grokRpc'
+import { ensureGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
 
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
   app: { isReady: () => false }
 }))
+
+afterEach(() => stopGrokAccountWatch('account'))
 
 const scope = { accountId: 'account', agentId: 'agent', sessionId: 'session', timeoutMs: 1000 }
 const wireScope = { agent_id: scope.agentId, session_id: scope.sessionId }
@@ -243,6 +246,92 @@ it('checks the next prompt across history pages before assigning an unidentified
   } finally {
     controller.abort()
     await result
+    vi.useRealTimers()
+  }
+})
+
+it('reuses the account-level watch stream for a covered session without opening a second stream or history poller', async () => {
+  vi.useFakeTimers()
+  try {
+    let pushFrame: ((frame: Record<string, unknown>) => void) | undefined
+    const watchTranscripts = vi.fn(async function* (_params: unknown, signal?: AbortSignal) {
+      const queue: Record<string, unknown>[] = []
+      let wake: (() => void) | undefined
+      pushFrame = (frame) => { queue.push(frame); wake?.() }
+      while (!signal?.aborted) {
+        while (queue.length) yield queue.shift()!
+        await new Promise<void>((resolve) => {
+          wake = resolve
+          signal?.addEventListener('abort', () => resolve(), { once: true })
+        })
+      }
+    })
+    const listTranscriptEntries = vi.fn(async () => ({ generation: 1, current_updated_seq: '8', entries: [] }))
+    const client = { watchTranscripts, listTranscriptEntries } as unknown as GrokConnectClient
+    ensureGrokAccountWatch({
+      accountId: scope.accountId,
+      targets: [{ agentId: scope.agentId, sessionId: scope.sessionId, conversationId: 'conv-1' }],
+      createClient: async () => client,
+      emit: () => undefined
+    })
+    await vi.waitFor(() => expect(pushFrame).toBeTypeOf('function'))
+
+    const pending = watchUntilReply(client, { ...scope, afterUpdatedSeq: '8', afterMessageId: 'nonce', timeoutMs: 30_000 })
+    pushFrame!(rows([user]))
+    pushFrame!(rows([reply('answer', '9')]))
+    pushFrame!({ agent_state: { ...wireScope, is_running: false } })
+    await vi.advanceTimersByTimeAsync(2_500)
+    await expect(pending).resolves.toMatchObject({
+      text: 'answer',
+      messages: [expect.objectContaining({ messageId: 'grok_answer', text: 'answer' })]
+    })
+    expect(watchTranscripts).toHaveBeenCalledOnce()
+    expect(listTranscriptEntries).toHaveBeenCalledOnce()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('falls back to history polling only while the tapped account stream is disconnected', async () => {
+  vi.useFakeTimers()
+  const controller = new AbortController()
+  try {
+    let attempts = 0
+    const watchTranscripts = vi.fn(async function* (_params: unknown, signal?: AbortSignal) {
+      if (++attempts === 1) {
+        yield rows([user])
+        return
+      }
+      await new Promise<void>((resolve) => signal?.addEventListener('abort', () => resolve(), { once: true }))
+    })
+    let seeded = false
+    const listTranscriptEntries = vi.fn(async () => {
+      if (!seeded) {
+        seeded = true
+        return { generation: 1, current_updated_seq: '8', entries: [] }
+      }
+      return { generation: 1, entries: [user, reply('recovered', '9')] }
+    })
+    const client = { watchTranscripts, listTranscriptEntries } as unknown as GrokConnectClient
+    ensureGrokAccountWatch({
+      accountId: scope.accountId,
+      targets: [{ agentId: scope.agentId, sessionId: scope.sessionId, conversationId: 'conv-1' }],
+      createClient: async () => client,
+      emit: () => undefined
+    })
+    const delivered = vi.fn()
+    const pending = watchUntilReply(client, {
+      ...scope, afterUpdatedSeq: '8', afterMessageId: 'nonce', timeoutMs: 30_000, signal: controller.signal
+    }).then(delivered, () => undefined)
+    await vi.advanceTimersByTimeAsync(7_000)
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: 'recovered',
+      messages: [expect.objectContaining({ messageId: 'grok_recovered' })]
+    }))
+    await pending
+    expect(listTranscriptEntries.mock.calls.length).toBeGreaterThanOrEqual(2)
+  } finally {
+    controller.abort()
     vi.useRealTimers()
   }
 })

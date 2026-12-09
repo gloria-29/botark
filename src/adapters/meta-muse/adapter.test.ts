@@ -228,4 +228,43 @@ describe('MuseAdapter approvals', () => {
     resolveSend({ text: 'late' })
     await expect(send).rejects.toMatchObject({ name: 'AbortError' })
   })
+
+  it('backs off approval polling exponentially when the gateway is unreachable and recovers on success', async () => {
+    vi.useFakeTimers()
+    try {
+      const adapter = new MuseAdapter()
+      await adapter.ensureSession('acc_1')
+      let approvalCalls = 0
+      const pollTimes: number[] = []
+      let resolveSend!: (value: unknown) => void
+      rpcMock.mockImplementation((req: { method: string }) => {
+        if (req.method === 'chat.stream') return new Promise((resolve) => { resolveSend = resolve })
+        if (req.method === 'egress.approvals') {
+          pollTimes.push(Date.now())
+          if (++approvalCalls <= 2) return Promise.reject(new Error('gateway unreachable'))
+          return Promise.resolve({ pending: [] })
+        }
+        return Promise.resolve({ ok: true })
+      })
+      const send = adapter.sendMessage({ accountId: 'acc_1', conversationId: 'bot', text: 'hello' })
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollTimes).toHaveLength(1)
+      // First failure waits 3s (t=6s), second failure backs off to 6s (t=12s).
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollTimes).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(pollTimes).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollTimes).toHaveLength(3)
+      // Success resets backoff to 3s (fires at ~15s).
+      await vi.advanceTimersByTimeAsync(3_100)
+      expect(pollTimes).toHaveLength(4)
+
+      mainEventListener?.({ type: 'stream', accountId: 'acc_1', conversationId: 'bot', messageId: 'm1', done: true, text: 'done' })
+      resolveSend({ text: 'done' })
+      await expect(send).resolves.toMatchObject({ messageId: expect.any(String) })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

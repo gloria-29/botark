@@ -373,9 +373,10 @@ Host capabilities 缓存示例：
    - `access_denied`：针对单个 Agent 的拒绝仅摘除该 Agent 的订阅游标（避免整个账号多路复用流被反复拒绝），账号级拒绝则触发鉴权刷新与退避。
    - 其余帧：`box_state`、`page_title_changed`、`ping`、`computer_actions`。
    - 限流与服务端忙（HTTP 429 / Connect `RetryInfo.retryDelay`）遵循 `Retry-After` / `retryDelay` 退避。
+   - 发消息等待回复（`watchUntilReply`）：当目标 `(agentId, sessionId)` 已被账号级常驻流覆盖时，直接通过 `subscribeFrames` 复用该流的帧事件，不再为每次发送额外打开单 Agent 流或每 4 秒轮询历史；仅当会话未被常驻流覆盖（如临时房间会话）或常驻流断开时才回退到独立流 / 历史补拉。
 3. **三段式多模态附件上传与预签名读取**：
-   - 上传：`BeginGrokBotAttachmentUpload`（支持 `SINGLE_PUT` 与 `MULTIPART`）→ `PresignGrokBotAttachmentUploadParts` + PUT → `CompleteGrokBotAttachmentUpload` 返回 `alias` 填入 `SendGrokBotUserMessage.attachment_paths`。
-   - 读取：`ResolveGrokBotAttachmentReads` 预签名 URL 缓存 + 主进程代理下载；右侧文件库支持 `BeginGrokBotAgentFileUpload` / `FinishGrokBotAgentFileUpload` 以及 `AgentStoreService.ReadAgentStoreFile` 分屏画布预览。
+   - 上传：`BeginGrokBotAttachmentUpload`（支持 `SINGLE_PUT` 与 `MULTIPART`）→ `PresignGrokBotAttachmentUploadParts` + PUT（多分片以有界并发 3 上传）→ `CompleteGrokBotAttachmentUpload` 返回 `alias` 填入 `SendGrokBotUserMessage.attachment_paths`。
+   - 读取：`ResolveGrokBotAttachmentReads` 预签名 URL 账号级缓存（流式气泡、历史水合与附件下载共用，提前 30 秒续签；下载遇 401/403 时强制刷新重试一次）+ 主进程代理下载；右侧文件库支持 `BeginGrokBotAgentFileUpload` / `FinishGrokBotAgentFileUpload` 以及 `AgentStoreService.ReadAgentStoreFile` 分屏画布预览。
 4. **统一交互卡片 `GrokBotMessagingCard` + Widget + 四类审批**：
    - 支持 `0.79.3` 新增的 `GetGrokBotMessagingCard` / **`AnswerGrokBotMessagingCard`**（覆盖 `APPROVAL / CHOICE / FORM / PAGE / PAYMENT`），以及 `RespondGrokBotWidget`、`SubmitGrokBotUserForm`、`SubmitGrokBotSecret`、`ResolveGrokBotAutoReviewApproval`、`ResolveGrokBotLocalToolPermission`、`ResolveGrokBotConnectorGrant`、`ResolveGrokBotVirtualCardApproval`、`ReactToGrokBotMessage`、`SearchGrokBotTranscripts`。
 5. **Agent / Room / Recipe / SandBox VM 全栈管理**：
