@@ -15,7 +15,7 @@
 
 ## samples 清单
 
-- `grokbot_service_methods_full.json` — 414 RPC（含块内 SandBox 族）  
+- `grokbot_service_methods_full.json` — 464 RPC（0.79.3，含块内 SandBox 族）  
 - `sandbox_service_methods_full.json` — SandBoxService 55  
 - `agentstore_service_methods_full.json` — 25  
 - `coordinator_gateway_methods.json` — VM gateway  
@@ -32,7 +32,7 @@
 | 断言 | 置信度 | 备注 |
 |---|---|---|
 | API base = `https://api2.cursor.sh` | **高** | asar 字面量 + `CURSOR_API_BASE_URL` |
-| ConnectRPC `aiserver.v1.GrokBotService` 414 方法 | **高** | proto.cjs 完整块解析 |
+| ConnectRPC `aiserver.v1.GrokBotService` 464 方法（0.79.3） | **高** | proto.cjs 完整块解析 |
 | `SendGrokBotUserMessage` / `WatchGrokBotTranscripts` 字段 | **高** | proto `$()` 描述符 |
 | 本地 blob 键编码与 roster 形状 | **高** | 实文件解码 |
 | Auth 头具体名字 / refresh 流程细节 | **中** | 见 `getAccessToken` 模式；未抓 HTTPS 明文 |
