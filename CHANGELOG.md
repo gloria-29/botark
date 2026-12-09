@@ -2,6 +2,30 @@
 
 All notable changes to **BotArk** (formerly BotHub) are documented in this file.
 
+## [0.20.0] - 2026-12-09
+
+### Added
+
+- **Mobile collaboration rooms on iOS & Android** (#112): continue desktop collaboration rooms from the LAN-paired iOS and Android companions over the existing Mobile Sync bridge. Both apps gain a **Rooms** tab with room cards showing live speaker/turn and task progress, plus a room chat view with a goal/task strip, tappable member chips, `@mention` autocomplete, and a stop-round button.
+- **Grok agent avatar fields** (#103): parse `avatar_url` and `avatar_version` from Grok Bot agent profiles.
+
+### Performance
+
+- **Per-bot sharded workspace persistence** (#120): workspace history is now stored in per-bot `localStorage` shards and each debounced flush writes only dirty shards, skipping the manifest envelope when unchanged. In 5 interleaved A/B rounds in Electron/Chromium (`scripts/bench/client-bench.mjs`, 15 bots × 400 messages across 50 streaming flushes), median save time dropped from 583.60 ms to 8.30 ms (**70.3x faster**, -98.6%) and bytes written dropped from 211.56 MiB to 14.20 MiB (**93.3% less I/O**), with rehydration 1.46x faster (5.70 ms → 3.90 ms).
+- **O(n) protocol stream framing & batched Grok hydration** (#118): replaced quadratic buffer rescans in Muse Noise NDJSON, Antigravity jspb-JSON, and Hark, Dot, and DS Bot SSE readers with incremental line/SSE splitters and a token-sliced jspb parser. Grok transcript hydration now fetches omitted bodies concurrently, resolves page media in one batched RPC, and seeds the watch cursor from the fetched page, cutting RPCs for a 60-entry page from 22 to 8 (2.59x faster at 2 ms RTT). In 5 interleaved A/B rounds, a 12 MiB Muse snapshot dropped from 599.78 ms to 7.73 ms (**77.6x faster**), a 4 MiB Antigravity jspb stream dropped from 113.55 ms to 14.85 ms (**7.6x faster**), and 4 MiB Hark SSE dropped from 59.26 ms to 15.80 ms (**3.8x faster**).
+- **Renderer streaming Markdown, transcript rows, and sidebar previews** (#116): incremental Markdown block segmentation resumes from the last completed block with a two-generation cache and memoized completed blocks; memoized transcript rows re-render only the active streaming bubble; sidebar previews reuse a shared `Intl.DateTimeFormat` and bounded whitespace collapsing; store updates use tail-first lookups and cached JSON serialization. In 5 interleaved A/B rounds, real Chromium `MessageList` rendering (500 messages, 200 deltas) dropped from 54.00 ms to 15.20 ms (**3.55x faster**), and Node Markdown block segmentation dropped from 14.67 ms to 2.52 ms (**5.82x faster**).
+- **Native Grok frame decoding & cached proxy config reads** (#111): Grok Connect frames are now base64-decoded natively, and per-account proxy URLs are cached instead of re-reading the encrypted store on every lookup. In 5 interleaved A/B rounds, 300 Grok streaming frames decoded **10.2x faster** (83.77 ms → 8.20 ms) and 1,000 proxy lookups across 100 accounts ran **14.1x faster** (76.60 ms → 5.45 ms).
+- **Grok single-watch reply waits, shared attachment cache & concurrent uploads** (#117): reply waiters tap frames directly from the existing account-level `WatchGrokBotTranscripts` stream instead of opening a duplicate single-agent stream and 4s history poller; `downloadAttachment` reuses the shared presigned-read cache; multipart uploads run up to 3 parts concurrently; Muse approval polling backs off on errors and relaxes when live stream events keep approvals fresh.
+- **Dot WebSocket-aware adaptive polling** (#119): while the Dot Celsius realtime WebSocket is live, fallback room history polling stretches from 1.8s to 8s (~4.4x fewer requests) while keeping prompt settle checks on pushed events, and redundant App-Server WebSocket busy probes are skipped when recent WS activity already confirms the turn is running.
+
+### Fixed
+
+- **Antigravity repeated HTTP 401 during macOS login & verification** (#114): `SAPISIDHASH` now signs cookies with RPC-origin (`aicode.clients6.google.com`) precedence so the signature matches the transmitted cookie jar; session probing falls back across multi-account `authuser` indices on 401/403; `SAPISIDHASH` timestamps compensate for local clock skew using Google's `Date` header; JSPB gRPC error envelopes inside HTTP 200 responses are detected instead of being misread as profiles; DevTools "Copy Request Headers" paste import keeps multi-line headers; macOS Client Hints report the real `process.getSystemVersion()`; and redacted `[antigravity-auth]` diagnostics are written to `~/Library/Logs/BotArk/antigravity-auth.log` without logging secrets.
+- **Grok & Hark stream lifecycle hardening** (#113): the persistent Grok watch refreshes rejected tokens once on HTTP 401, honors `Retry-After` and `RetryInfo.retryDelay` rate-limit backoff, recovers monotonically from `cursor_too_old` without full transcript replays, prunes per-agent cursors on `access_denied`, cleans up cleared generations in the UI via `message_deleted`, and applies incremental `roster_changed` payloads without a redundant `ListGrokBotAgents` round-trip. Hark sync now advances cursors on frame-less polls, backs off on transient errors, and stops immediately on 401.
+- **Dot retry loops, native turn errors & Gemini stall timeouts** (#115): Dot background Celsius WS and room polling stop on 401 (instead of looping on expired tokens) and back off exponentially on transient errors; Dot native App-Server turns now surface `turn/failed` and non-retried errors instead of returning empty replies or hanging for 120s; Gemini streams now enforce a 45s connect/headers timeout and 90s per-chunk SSE idle timeout inside the 10-minute budget.
+- **Dot & Gemini post-acceptance no-reply classification** (#119): errors and cancellations after a turn has been accepted are now classified as `no-reply` so collaboration rooms do not misclassify accepted turns as unsent and double-send.
+- **Dependency updates** (#93, #95, #96, #97): updated `undici` to 8.14.1, `ws` to 8.23.1, `lucide-react` to 1.83.0, and `vitest` to 5.1.2.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added
