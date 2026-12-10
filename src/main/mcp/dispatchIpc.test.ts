@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserWindow } from 'electron'
-import { DISPATCH_MCP_CHANNEL, type DispatchMcpRequest } from '@shared/dispatchMcp'
+import { DISPATCH_MCP_CHANNEL, type DispatchMcpRequest, type DispatchMcpStateView } from '@shared/dispatchMcp'
 
 const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
@@ -39,10 +39,13 @@ const win = { webContents: sender, isDestroyed: () => false }
 
 let registeredHandler: ((event: unknown, request: DispatchMcpRequest) => Promise<unknown>) | undefined
 
-function ipc(request: DispatchMcpRequest, eventOverride?: { sender: unknown; senderFrame: unknown }) {
+function ipc(
+  request: DispatchMcpRequest,
+  eventOverride?: { sender: unknown; senderFrame: unknown }
+): Promise<DispatchMcpStateView> {
   registeredHandler ??= mocks.handle.mock.calls.find((call) => call[0] === DISPATCH_MCP_CHANNEL)?.[1]
   if (!registeredHandler) throw new Error('IPC handler not registered')
-  return registeredHandler(eventOverride ?? { sender, senderFrame: sender.mainFrame }, request)
+  return registeredHandler(eventOverride ?? { sender, senderFrame: sender.mainFrame }, request) as Promise<DispatchMcpStateView>
 }
 
 describe('dispatch MCP IPC controller', () => {
