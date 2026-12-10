@@ -1,4 +1,5 @@
 import { DISPLAY_LOCALE_CHANNEL, isDisplayLocale } from '@shared/displayLocale'
+import { DISPATCH_MCP_CHANNEL } from '@shared/dispatchMcp'
 import type { GeminiEvent } from '@shared/gemini'
 import { SETTINGS_MENU_CHANNEL } from '@shared/settingsMenu'
 import { SLACK_CHANNEL, SLACK_INBOUND, type SlackInbound } from '@shared/slack'
@@ -261,6 +262,9 @@ const bridge: BotHubBridge = {
   },
   workspacePortal: {
     manage: (request) => ipcRenderer.invoke(WORKSPACE_PORTAL_CHANNEL, request)
+  },
+  dispatchMcp: {
+    request: (request) => ipcRenderer.invoke(DISPATCH_MCP_CHANNEL, request)
   },
   mobileSync: {
     getState: () => ipcRenderer.invoke(MOBILE_SYNC_CHANNELS.getState),

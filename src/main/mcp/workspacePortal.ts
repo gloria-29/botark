@@ -1,11 +1,10 @@
 import { nativeDisplayCopy } from '../nativeDisplayCopy'
-import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import type { ChildProcessByStdio } from 'node:child_process'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
-import { delimiter, join } from 'node:path'
-import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
 import type { Readable } from 'node:stream'
+import { startCloudflaredQuickTunnel } from './cloudflaredTunnel'
 import { fileTools, workspaceFile } from './workspaceFiles'
 import { onWorkspaceRootChanged, resolveWorkspaceRootFor } from './hub'
 import type {
@@ -37,7 +36,6 @@ import { WORKSPACE_PORTAL_CHANNEL } from '@shared/workspacePortal'
 
 const PORTAL_HOST = '127.0.0.1'
 const MAX_BODY = 128 * 1024
-const TUNNEL_START_TIMEOUT_MS = 30_000
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60 * 1000
 const TRUNCATED_SENTINEL = '… (listing truncated)'
 
@@ -121,26 +119,6 @@ function tokensMatch(supplied: string | string[] | undefined, expected: string):
   const b = Buffer.from(expected, 'utf-8')
   if (a.length !== b.length) return false
   return timingSafeEqual(a, b)
-}
-
-function tunnelBinary(): string | null {
-  const name = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'
-  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
-  const extraUnixDirs = process.platform === 'win32' ? [] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
-  const roots = [
-    process.resourcesPath ? join(process.resourcesPath, 'bin') : null,
-    process.resourcesPath ?? null,
-    join(app.getPath('userData'), 'bin'),
-    join(process.cwd(), 'resources', 'bin'),
-    ...extraUnixDirs,
-    ...pathDirs
-  ].filter((root): root is string => Boolean(root))
-
-  for (const root of roots) {
-    const candidate = join(root, name)
-    if (existsSync(candidate)) return candidate
-  }
-  return null
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -482,57 +460,19 @@ async function confirmPublicTunnel(owner: BrowserWindow, root: string): Promise<
 
 async function startTunnel(session: PortalSession): Promise<void> {
   if (!tunnelEnabled) return
-  const binary = tunnelBinary()
-  if (!binary) {
-    session.error = '未找到 cloudflared，无法发布临时公网门户'
-    return
-  }
-  const proc = spawn(binary, ['tunnel', '--url', session.localUrl, '--no-autoupdate'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true
-  })
-  session.tunnel = proc
-  const pattern = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/
-  const found = await new Promise<string | undefined>((resolve) => {
-    let settled = false
-    const finish = (value: string | undefined): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      proc.stdout?.off('data', onData)
-      proc.stderr?.off('data', onData)
-      proc.off('exit', onExit)
-      proc.off('error', onError)
-      resolve(value)
-    }
-    const timer = setTimeout(() => finish(undefined), TUNNEL_START_TIMEOUT_MS)
-    const onData = (chunk: Buffer): void => {
-      const match = pattern.exec(chunk.toString('utf-8'))
-      if (match) finish(match[0])
-    }
-    const onExit = (): void => finish(undefined)
-    const onError = (): void => finish(undefined)
-    proc.stdout?.on('data', onData)
-    proc.stderr?.on('data', onData)
-    proc.on('exit', onExit)
-    proc.on('error', onError)
-  })
-  if (found) {
-    session.publicUrl = found
+  try {
+    const handle = await startCloudflaredQuickTunnel(session.localUrl)
+    session.tunnel = handle.proc
+    session.publicUrl = handle.publicUrl
     session.error = undefined
-    proc.once('exit', () => {
+    handle.proc.once('exit', () => {
       if (sessions.get(session.scope) === session) {
         void closePortal(session.scope)
       }
     })
-  } else {
-    try {
-      proc.kill()
-    } catch {
-      /* ignore */
-    }
+  } catch (error) {
     session.tunnel = null
-    session.error = 'cloudflared 隧道启动超时或失败'
+    session.error = error instanceof Error ? error.message : String(error)
   }
 }
 

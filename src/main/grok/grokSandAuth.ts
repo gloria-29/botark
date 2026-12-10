@@ -24,7 +24,7 @@ import { readJsonFile, writeJsonAtomic } from '../jsonFile'
 import { applyProxyToPartition, loadAccountProxyUrl } from '../muse/accountProxy'
 import { proxyFetch } from '../proxyTransport'
 import { partitionForAccount } from '../webContentsViewManager'
-import { clearGrokMainAuth, getGrokMainAuth, setGrokMainAuth, type GrokMainAuth } from './grokAuthStore'
+import { clearGrokMainAuth, getGrokMainAuth, listGrokMainAuthAccountIds, setGrokMainAuth, type GrokMainAuth } from './grokAuthStore'
 import { restartGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
 
 export const SAND_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB'
@@ -610,6 +610,19 @@ function readFile(): StoreFile {
 
 function writeFile(store: StoreFile): void {
   writeJsonAtomic(storePath(), store)
+}
+
+/** Account ids with persisted or in-memory Grok credentials (never returns tokens). */
+export function listGrokAccountIds(): string[] {
+  const ids = new Set<string>(listGrokMainAuthAccountIds())
+  try {
+    for (const [accountId, entry] of Object.entries(readFile())) {
+      if (entry && typeof entry.enc === 'string' && entry.enc) ids.add(accountId)
+    }
+  } catch {
+    /* keep in-memory ids if the store is unreadable */
+  }
+  return [...ids]
 }
 
 const withTokenStoreLock = createMutex()

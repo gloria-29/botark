@@ -409,5 +409,7 @@ export const desktopNotices: Record<string, string> = {
   "需要查看、搜索或修改工作区时，用你的网页抓取工具打开这个地址，按页面上的说明操作即可。": "When you need to view, search or modify a workspace, open this address with your web-page grab tool, just do as indicated on the page.",
   "需要重新登录 Google Antigravity": "Need to re-enter Google Antigravity",
   "验证期间 DS Bot 账号配置已更改，请重试": "DS Bot account configuration changed during validation, please try again",
-  "验证期间 Hermes 账号配置已更改，请重试": "Hermes account configuration changed during validation, please try again"
+  "验证期间 Hermes 账号配置已更改，请重试": "Hermes account configuration changed during validation, please try again",
+  "请先在下方勾选至少一个允许委派的 Grok Bot 智能体。": "Select at least one Grok Bot agent below before enabling the connector.",
+  "已取消开启跨平台调度连接器。": "Connector setup was canceled."
 }

@@ -20,3 +20,7 @@ export function clearGrokMainAuth(accountId: string): void {
   if (accountId === '*') auths.clear()
   else auths.delete(accountId)
 }
+
+export function listGrokMainAuthAccountIds(): string[] {
+  return [...auths.keys()]
+}

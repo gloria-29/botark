@@ -1,3 +1,4 @@
+import type { DispatchMcpBridge } from './dispatchMcp'
 import type { SlackBridge } from './slack'
 import type { WorkspaceBridge } from './workspace'
 import type { PortalBridge } from './workspacePortal'
@@ -323,5 +324,6 @@ export interface BotHubBridge {
   readonly slack?: SlackBridge
   readonly workspace?: WorkspaceBridge
   readonly workspacePortal?: PortalBridge
+  readonly dispatchMcp?: DispatchMcpBridge
   readonly vault?: VaultBridge
 }

@@ -149,6 +149,7 @@ export interface BotHubState {
     | 'cue-accounts'
     | 'ds-bot-accounts'
     | 'mcp-hub'
+    | 'dispatch-mcp'
     | 'mobile-sync'
     | 'proxy-pool'
   /** Active document/article opened in the right-side Split-Pane Document Canvas. */
@@ -202,6 +203,7 @@ export interface BotHubState {
       | 'cue-accounts'
       | 'ds-bot-accounts'
       | 'mcp-hub'
+      | 'dispatch-mcp'
       | 'mobile-sync'
       | 'proxy-pool'
   ) => void
