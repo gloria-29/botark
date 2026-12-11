@@ -73,6 +73,7 @@ import com.qybaihe.botark.model.SyncedRoomMember
 import com.qybaihe.botark.model.SyncedRoomMessage
 import com.qybaihe.botark.model.SyncedRoomTask
 import com.qybaihe.botark.model.SyncedRoomTaskCounts
+import com.qybaihe.botark.viewmodel.BotArkUiState
 import com.qybaihe.botark.ui.components.PlatformBadgePill
 import com.qybaihe.botark.ui.components.PlatformIcon
 import com.qybaihe.botark.ui.components.decodeBase64Image
