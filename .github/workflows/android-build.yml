@@ -12,6 +12,9 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,11 +25,15 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # 不用 android-actions/setup-android@v3：它内部执行 sdkmanager tools，
+      # 新版 runner 镜像已移除 tools 包，会直接失败。直接用镜像自带的 SDK。
       - name: Install SDK platform 35 and build-tools
-        run: sdkmanager --install "platforms;android-35" "build-tools;35.0.0" > /dev/null
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platforms;android-35" "build-tools;35.0.0" "platform-tools" > /dev/null || true
+          ls "$ANDROID_HOME/platforms"
 
       - name: Build debug APK
         run: |
